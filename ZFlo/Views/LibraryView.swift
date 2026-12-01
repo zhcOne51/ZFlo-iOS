@@ -81,7 +81,7 @@ struct LibraryView: View {
         .listStyle(.insetGrouped)
     }
 
-    private var sourceVideosList: some View {
+    @ViewBuilder private var sourceVideosList: some View {
         let sources = Database.shared.allSources()
         if sources.isEmpty {
             EmptyStateView(icon: "antenna.radiowaves.left.and.right",

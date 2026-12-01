@@ -17,7 +17,8 @@ final class Database {
             dbQueue = try! DatabaseQueue()
             return
         }
-        try? dbQueue.write { db in
+        do {
+        try dbQueue.write { db in
             if !(try? db.tableExists("videos")) ?? false {
                 try db.create(table: "videos") { t in
                     t.column("id", .text).primaryKey()
@@ -173,6 +174,9 @@ final class Database {
                     t.column("timestamp", .double).notNull()
                 }
             }
+        }
+        } catch {
+            // 迁移失败：保持内存库可用
         }
     }
 
@@ -348,7 +352,8 @@ final class Database {
     func addSearchHistory(_ q: String) {
         guard !q.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         try? dbQueue.write { db in
-            try SearchHistory(query: q, timestamp: Date().timeIntervalSince1970).insert(db)
+            var h = SearchHistory(query: q, timestamp: Date().timeIntervalSince1970)
+            try h.insert(db)
             // 保留最近 50 条
             try db.execute(sql: """
                 DELETE FROM search_history

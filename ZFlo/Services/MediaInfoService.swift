@@ -5,7 +5,8 @@ import MobileVLCKit
 import VLCKit
 #endif
 
-/// 媒体信息探测：用 VLC 获取时长/分辨率/编码信息（对标 FfprobeService）
+/// 媒体信息探测：用 VLC 获取时长（对标 FfprobeService）
+/// MobileVLCKit 不暴露 tracks/bitRate，分辨率等元数据在播放时由 VLCMediaPlayer 提供
 final class MediaInfoService {
     static let shared = MediaInfoService()
 
@@ -24,18 +25,10 @@ final class MediaInfoService {
     func probe(url: URL) -> MediaInfo? {
         guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
         let media = VLCMedia(url: url)
-        // parse(options:) 是 VLCMedia 的解析入口（同步阻塞）
-        media.parse(withOptions: [.parseLocal, .fetchLocal])
+        _ = media.parse()
         var info = MediaInfo()
-        info.duration = media.length.value > 0 ? Double(media.length.value) / 1000.0 : nil
-        for track in media.tracks where track.trackType == .video {
-            info.width = track.videoWidth > 0 ? Int(track.videoWidth) : nil
-            info.height = track.videoHeight > 0 ? Int(track.videoHeight) : nil
-            info.codec = track.codecName
-            if track.fps > 0 { info.fps = track.fps }
-            break
-        }
-        info.bitrate = media.bitRate > 0 ? Int64(media.bitRate) : nil
+        let ms = media.length.intValue
+        if ms > 0 { info.duration = Double(ms) / 1000.0 }
         return info
     }
 }

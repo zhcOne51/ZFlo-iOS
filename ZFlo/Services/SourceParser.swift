@@ -41,8 +41,8 @@ enum SourceParser {
         if isChannelUrl(maybeRelative) { return maybeRelative }
         if maybeRelative.hasPrefix("//") { return "https:" + maybeRelative }
         if let url = URL(string: maybeRelative, relativeTo: URL(string: base)),
-           let absolute = url.absoluteString, absolute.hasPrefix("http") {
-            return absolute
+           url.absoluteString.hasPrefix("http") {
+            return url.absoluteString
         }
         return maybeRelative
     }
@@ -271,7 +271,11 @@ enum SourceParser {
         guard !groups.isEmpty else { return [] }
 
         // 优先含 m3u8 的线路
-        if let preferred = groups.first(where: { $0.contains(where: { $0.url.lowercased().contains(".m3u8") || $0.url.lowercased().contains("m3u8?") }) }) {
+        if let preferred = groups.first(where: { group in
+            group.contains(where: { play in
+                play.url.lowercased().contains(".m3u8") || play.url.lowercased().contains("m3u8?")
+            })
+        }) {
             return preferred
         }
         return groups[0]

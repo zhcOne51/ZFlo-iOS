@@ -4,7 +4,7 @@ import GRDB
 // MARK: - 本地视频（对标 shared/types.ts VideoFile）
 // 属性顺序 = 各调用点统一顺序；全部带默认值，memberwise init 可按 label 任意省略
 
-struct VideoFile: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct VideoFile: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var name: String = ""
     var path: String = ""
@@ -56,7 +56,7 @@ struct VideoFile: Codable, FetchableRecord, MutablePersistableRecord, Equatable 
 
 // MARK: - 源（对标 SourceItem）
 
-struct SourceItem: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct SourceItem: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var name: String = ""
     var type: String = "vod"               // vod / live / subscription
@@ -98,7 +98,7 @@ struct PageCursor: Codable, Equatable {
 
 // MARK: - 播放列表
 
-struct Playlist: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct Playlist: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var name: String = ""
     var descriptionText: String? = nil
@@ -114,7 +114,7 @@ struct Playlist: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
     }
 }
 
-struct PlaylistItem: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct PlaylistItem: Codable, FetchableRecord, PersistableRecord, Equatable {
     var playlistId: String = ""
     var videoPath: String = ""
     var sortOrder: Int = 0
@@ -126,7 +126,7 @@ struct PlaylistItem: Codable, FetchableRecord, MutablePersistableRecord, Equatab
 
 // MARK: - 收藏
 
-struct Favorite: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct Favorite: Codable, FetchableRecord, PersistableRecord, Equatable {
     var path: String = ""
     var name: String = ""
     var addedAt: Double = 0
@@ -138,7 +138,7 @@ struct Favorite: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
 
 // MARK: - 标签
 
-struct Tag: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct Tag: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var name: String = ""
     var color: String = "#5AC8FA"
@@ -149,7 +149,7 @@ struct Tag: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
 
 // MARK: - 播放进度（对标 recentPlayed / positions）
 
-struct PlayPosition: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct PlayPosition: Codable, FetchableRecord, PersistableRecord, Equatable {
     /// 本地视频 = path；源视频 = url
     var videoKey: String = ""
     var name: String = ""
@@ -166,7 +166,7 @@ struct PlayPosition: Codable, FetchableRecord, MutablePersistableRecord, Equatab
 
 // MARK: - 下载任务
 
-struct DownloadTask: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct DownloadTask: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var name: String = ""
     var url: String = ""
@@ -191,7 +191,7 @@ struct DownloadTask: Codable, FetchableRecord, MutablePersistableRecord, Equatab
 
 // MARK: - 书签
 
-struct Bookmark: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct Bookmark: Codable, FetchableRecord, PersistableRecord, Equatable {
     var id: String = ""
     var videoKey: String = ""
     var time: Double = 0
@@ -204,7 +204,7 @@ struct Bookmark: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
 
 // MARK: - 观看统计（单行 JSON，对标 PlayStats）
 
-struct PlayStatsPayload: Codable, FetchableRecord, MutablePersistableRecord, Equatable {
+struct PlayStatsPayload: Codable, FetchableRecord, PersistableRecord, Equatable {
     var key: String = "play"               // 固定单行
     var totalWatchTime: Double = 0
     var videoWatchCount: [String: Int] = [:]

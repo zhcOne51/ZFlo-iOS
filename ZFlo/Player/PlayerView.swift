@@ -244,7 +244,7 @@ struct PlayerView: View {
                     let deltaY = value.translation.height
                     if value.location.x < UIScreen.main.bounds.width / 2 {
                         volume = min(1, max(0, 0.7 - deltaY / 600))
-                        presentation.engine.mediaPlayer.volume = Int32(volume * 100)
+                        presentation.engine.mediaPlayer.audio.volume = Int32(volume * 100)
                     } else {
                         brightness = min(1, max(0, UIScreen.main.brightness - deltaY / 600))
                         UIScreen.main.brightness = brightness
@@ -273,8 +273,8 @@ struct PlayerView: View {
 
     private func scheduleHide() {
         controlsTimer?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            withAnimation(.easeInOut(duration: 0.3)) { self?.controlsVisible = false }
+        let work = DispatchWorkItem {
+            withAnimation(.easeInOut(duration: 0.3)) { self.controlsVisible = false }
         }
         controlsTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)

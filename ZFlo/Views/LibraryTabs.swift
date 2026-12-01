@@ -1,4 +1,5 @@
 import SwiftUI
+import GRDB
 
 /// 播放列表 / 收藏 / 统计 / 下载 四个 Tab
 
@@ -17,28 +18,10 @@ struct PlaylistsView: View {
                     NavigationLink {
                         PlaylistDetailView(playlist: playlist)
                     } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "list.bullet.rectangle")
-                                .foregroundColor(Color.accent)
-                                .font(.title3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(playlist.name).font(.subheadline.weight(.medium))
-                                let count = Database.shared.playlistItems(id: playlist.id).count
-                                Text("\(count) 个视频").font(.caption2).foregroundColor(.textSecondary)
-                            }
-                        }
+                        playlistRow(playlist)
                     }
                 }
-                .onDelete { offsets in
-                    for idx in offsets {
-                        let pl = playlists[idx]
-                        try? Database.shared.dbQueue.write { db in
-                            try Playlist.filter(Column("id") == pl.id).deleteAll(db)
-                            try PlaylistItem.filter(Column("playlistId") == pl.id).deleteAll(db)
-                        }
-                    }
-                    reload()
-                }
+                .onDelete(perform: deletePlaylists)
             }
             .listStyle(.insetGrouped)
             .overlay {
@@ -70,6 +53,35 @@ struct PlaylistsView: View {
 
     private func reload() {
         playlists = Database.shared.allPlaylists()
+    }
+
+    @ViewBuilder
+    private func playlistRow(_ playlist: Playlist) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "list.bullet.rectangle")
+                .foregroundColor(Color.accent)
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(playlist.name).font(.subheadline.weight(.medium))
+                Text(itemCountText(playlist)).font(.caption2).foregroundColor(.textSecondary)
+            }
+        }
+    }
+
+    private func itemCountText(_ playlist: Playlist) -> String {
+        let count = Database.shared.playlistItems(id: playlist.id).count
+        return "\(count) 个视频"
+    }
+
+    private func deletePlaylists(_ offsets: IndexSet) {
+        for idx in offsets {
+            let pl = playlists[idx]
+            try? Database.shared.dbQueue.write { db in
+                try Playlist.filter(Column("id") == pl.id).deleteAll(db)
+                try PlaylistItem.filter(Column("playlistId") == pl.id).deleteAll(db)
+            }
+        }
+        reload()
     }
 }
 
@@ -283,7 +295,7 @@ struct DownloadsView: View {
             }
             .navigationTitle("下载")
             .onAppear { tasks = service.tasks }
-            .onChange(of: service.tasks) { _, newTasks in tasks = newTasks }
+            .onChange(of: service.tasks) { newTasks in tasks = newTasks }
         }
     }
 

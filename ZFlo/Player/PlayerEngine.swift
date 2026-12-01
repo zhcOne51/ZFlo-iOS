@@ -104,7 +104,12 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     func snapshot() -> UIImage? {
-        mediaPlayer.videoSnapshot()
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zflo-snap-(UUID().uuidString).jpg")
+        mediaPlayer.saveVideoSnapshot(at: tmp.path, withWidth: 0, andHeight: 0)
+        let img = UIImage(contentsOfFile: tmp.path)
+        try? FileManager.default.removeItem(at: tmp)
+        return img
     }
 
     func stop() {
@@ -123,7 +128,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var lastSaved = 0.0
     private func tick() {
         currentTime = Double(mediaPlayer.time.intValue) / 1000.0
-        duration = Double(mediaPlayer.media.length.intValue) / 1000.0
+        duration = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
         if mediaPlayer.isPlaying { isPlaying = true }
         // 每 5 秒保存一次
         if currentTime - lastSaved > 5 {

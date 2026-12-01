@@ -56,7 +56,7 @@ struct RootView: View {
             SettingsView()
         }
         .preferredColorScheme(.dark)
-        .onChange(of: appState.currentTab) { _, newTab in
+        .onChange(of: appState.currentTab) { newTab in
             tab = newTab
         }
         .onAppear {

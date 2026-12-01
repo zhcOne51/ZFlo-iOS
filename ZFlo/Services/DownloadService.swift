@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 
 /// 下载服务：直链分片 + HLS 分段下载 + 断点续传
 /// 对标 desktop downloader（MultiSegmentDownloader / HlsParallelDownloader / DownloadResumer）
@@ -49,7 +50,8 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     private func insert(_ task: DownloadTask) {
-        try? Database.shared.dbQueue.write { db in try task.insert(db) }
+        var copy = task
+        try? Database.shared.dbQueue.write { db in try copy.insert(db) }
         reload()
     }
 

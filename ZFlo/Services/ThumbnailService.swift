@@ -1,23 +1,18 @@
 import Foundation
-#if canImport(MobileVLCKit)
-import MobileVLCKit
-#elseif canImport(VLCKit)
-import VLCKit
-#endif
+import AVFoundation
+import UIKit
 
-/// 缩略图服务：VLC MediaThumbnailer 后台截帧，缓存到 Thumbs 目录
-/// 对标桌面 ThumbnailService（ffmpeg 截帧 → 缓存）
-final class ThumbnailService: NSObject, MediaThumbnailing {
+/// 缩略图服务：AVAssetImageGenerator 截帧，缓存到 Thumbs 目录
+/// （MobileVLCKit 无 MediaThumbnailer；AVFoundation 对 mp4/mov/m4v 有效，
+///  mkv/avi 等容器不支持时返回 nil，UI 显示占位图）
+final class ThumbnailService {
     static let shared = ThumbnailService()
 
-    private var thumbnailers: [String: MediaThumbnailer] = [:]
     private var pending: [(video: VideoFile, completion: (URL?) -> Void)] = []
     private var isRunning = false
     private let queue = DispatchQueue(label: "zflo.thumbnail", qos: .userInitiated)
 
-    private override init() {
-        super.init()
-    }
+    private init() {}
 
     func thumbURL(for video: VideoFile) -> URL? {
         let path = FileSystem.thumbPath(for: video.id.replacingOccurrences(of: "/", with: "_"))
@@ -54,48 +49,26 @@ final class ThumbnailService: NSObject, MediaThumbnailing {
     /// 同步截帧（在 queue 后台线程执行）。返回缓存文件 URL 或 nil
     private func generateSync(video: VideoFile) -> URL? {
         let dest = FileSystem.thumbPath(for: video.id.replacingOccurrences(of: "/", with: "_"))
-        let fileURL: URL
-        if video.isSource {
-            if let networkUrl = video.networkUrl, let u = URL(string: networkUrl) {
-                fileURL = u
-            } else {
-                fileURL = URL(fileURLWithPath: video.path)
-            }
-        } else {
-            fileURL = URL(fileURLWithPath: video.path)
-        }
         // 仅本地文件可截帧（网络流走远程封面，不在这里）
-        guard fileURL.isFileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
-            return nil
-        }
+        guard !video.isSource else { return nil }
+        let fileURL = URL(fileURLWithPath: video.path)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
 
-        let media = VLCMedia(url: fileURL)
-        let thumbnailer = MediaThumbnailer(media: media, delegate: self)
-        thumbnailers[video.id] = thumbnailer
-        thumbnailer.snapshotPosition = 0.1
-        thumbnailer.thumbnailWidth = 480
-        thumbnailer.thumbnailHeight = 0
-        thumbnailer.thumbnailFormat = .jpg
-
-        // 同步生成（阻塞当前后台线程，可接受）
-        guard let image = thumbnailer.thumbnail() else {
-            thumbnailers[video.id] = nil
-            return nil
-        }
-        thumbnailers[video.id] = nil
-        guard let data = image.jpegData(compressionQuality: 0.8) else { return nil }
+        let asset = AVAsset(url: fileURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 0)
+        let time = CMTime(seconds: 1.0, preferredTimescale: 600)
         do {
+            let cgImage = try generator.copyCGImage(at: time, actualTime: nil)
+            let image = UIImage(cgImage: cgImage)
+            guard let data = image.jpegData(compressionQuality: 0.8) else { return nil }
             try data.write(to: dest)
             return dest
         } catch {
             return nil
         }
     }
-
-    // MARK: - MediaThumbnailing 协议（本实现走同步 thumbnail()，delegate 仅占位）
-
-    func mediaThumbnailerDidFinish(_ thumbnailer: MediaThumbnailer, thumbnail: UIImage) {}
-    func mediaThumbnailerDidFail(_ thumbnailer: MediaThumbnailer, error: Error) {}
 }
 
 extension VideoFile {

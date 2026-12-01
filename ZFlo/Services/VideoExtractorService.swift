@@ -74,7 +74,7 @@ final class VideoExtractorService {
         return videoExts.contains { path.hasSuffix($0) }
     }
 
-    private func isVideoUrl(_ url: String) -> Bool {
+    func isVideoUrl(_ url: String) -> Bool {
         let lower = url.lowercased()
         if videoExts.contains(where: { lower.contains($0) }) { return true }
         return lower.contains("video") || lower.contains("stream") || lower.contains("play") || lower.contains("media")
@@ -183,13 +183,13 @@ final class VideoExtractorService {
         }
         if url.contains("youtube.com") || url.contains("youtu.be") {
             if let html = await fetch(url: url, headers: [:]) {
-                let videos = extractYouTube(html: html)
+                let videos = extractYouTube(html)
                 if !videos.isEmpty { return videos }
             }
         }
         if url.contains("vimeo.com") {
             if let html = await fetch(url: url, headers: [:]) {
-                let videos = extractVimeo(html: html)
+                let videos = extractVimeo(html)
                 if !videos.isEmpty { return videos }
             }
         }

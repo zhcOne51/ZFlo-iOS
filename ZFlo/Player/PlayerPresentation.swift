@@ -21,7 +21,6 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         self.queue = queue
         self.title = video.name
         self.queueIndex = queue.firstIndex(where: { $0.path == video.path }) ?? 0
-        super.init()
 
         engine.onProgress = { [weak self] time, duration in
             self?.saveProgress(time: time, duration: duration)
