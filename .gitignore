@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+*.swp
+
+# Xcode
+build/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+xcuserdata/
+
+# XcodeGen 生成物（.xcodeproj 由 project.yml 生成，不入库）
+*.xcodeproj
+
+# CocoaPods
+Pods/
+Podfile.lock
+
+# iOS
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# 本地
+.tmp/
