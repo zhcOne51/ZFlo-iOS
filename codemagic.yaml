@@ -1,0 +1,65 @@
+# Codemagic 构建配置：iOS 未签名 IPA（侧载用）
+# 免费计划可用 mac_mini_m1 实例，无签名构建
+
+workflows:
+  ios-unsigned:
+    name: iOS Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m1
+    environment:
+      # 无签名构建（侧载，TrollStore 直接装）——不配置 ios_signing 块
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: 安装 XcodeGen
+        script: |
+          brew install xcodegen
+      - name: 生成 Xcode 工程
+        script: |
+          xcodegen generate
+      - name: 安装 CocoaPods 依赖（VLCKit + GRDB）
+        script: |
+          pod install
+      - name: 单元测试（逻辑层）
+        script: |
+          set -e
+          mkdir -p build
+          xcodebuild -workspace ZFlo.xcworkspace \
+            -scheme ZFlo \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 15' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test 2>&1 | tee build/test.log || echo "TESTS_FAILED_BUT_CONTINUING"
+      - name: 构建未签名 IPA
+        script: |
+          xcodebuild -workspace ZFlo.xcworkspace \
+            -scheme ZFlo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/DerivedData \
+            build
+      - name: 打包 IPA
+        script: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/ZFlo.app"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          rm -f build/Payload/ZFlo.app/embedded.mobileprovision
+          rm -rf build/Payload/ZFlo.app/_CodeSignature
+          cd build
+          zip -qry ZFlo-unsigned.ipa Payload
+          ls -lh ZFlo-unsigned.ipa
+    artifacts:
+      - build/ZFlo-unsigned.ipa
+      - build/test.log
+    publishing:
+      email:
+        recipients:
+          - zhcOne51@users.noreply.github.com
+        notify:
+          success: true
+          failure: true

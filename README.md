@@ -42,25 +42,17 @@ ZFlo/
 | 观看统计 | ✅ `StatsService` 对齐 `stats.ts` |
 | **yt-dlp / ffmpeg 转码 / 局域网共享 / SSE 同步** | ❌ 不移植（独立运行不需要；iOS 无 Python/ffmpeg） |
 
-## 构建（Windows 侧载流程）
+## 构建（Windows 侧载流程 · Codemagic）
 
-本机只有 Windows → 源码在 Windows 编写，**构建在 GitHub Actions 的 macOS runner 上完成**，产物是未签名 .ipa。
+本机只有 Windows → 源码在 Windows 编写，**构建在 Codemagic 的 macOS 实例上完成**（免费计划 500 分钟/月），产物是未签名 .ipa。仓库内 `codemagic.yaml` 已配置好全部步骤。
 
-1. 推到 GitHub：
-   ```bash
-   git init && git add . && git commit -m "init"
-   git remote add origin https://github.com/<you>/ZFlo-iOS.git
-   git push -u origin main
-   ```
-2. GitHub Actions 自动跑 `build-ipa.yml`：
-   - macos-14 runner 装 Xcode + CocoaPods + XcodeGen
-   - `pod install`（VLCKit + GRDB）
-   - `xcodegen generate` 生成工程
-   - `xcodebuild` 无签名构建 iphoneos Release
-   - 打包 `ZFlo-unsigned.ipa` 上传 artifact
-3. 下载 artifact → 侧载：
-   - **TrollStore**（iOS 14.0–16.6.1 等）：`trollstore` 直接安装未签名 .ipa
-   - **AltStore**：需要 Apple ID，会签名
+1. 代码推到 GitHub（已完成）：`github.com/zhcOne51/ZFlo-iOS`
+2. 打开 **https://codemagic.io/start**，用 GitHub 账号登录
+3. 授权 Codemagic 访问仓库 → Add application → 选 `ZFlo-iOS`
+4. Codemagic 自动识别 `codemagic.yaml` → 点 **Start new build**
+5. 构建流程：装 XcodeGen → `xcodegen generate` → `pod install`（VLCKit + GRDB）→ 单元测试 → 无签名 Release 构建 → 打包 `ZFlo-unsigned.ipa`
+6. 构建完成在 artifact 里下载 **ZFlo-unsigned.ipa** → 侧载：
+   - **TrollStore**（iOS 14.0–16.6.1 等）：直接安装未签名 .ipa
    - **Sideloadly**（Windows 工具，免费 Apple ID 即可，7 天重签）
 
 > 未签名 .ipa 无法直接安装到未越狱设备——用 TrollStore（不用签）或 Sideloadly（免费签 7 天）。
