@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(MobileVLCKit)
+import MobileVLCKit
+#elseif canImport(VLCKit)
 import VLCKit
+#endif
 
 /// 媒体信息探测：用 VLC 获取时长/分辨率/编码信息（对标 FfprobeService）
 final class MediaInfoService {

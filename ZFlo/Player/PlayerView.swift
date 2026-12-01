@@ -1,5 +1,9 @@
 import SwiftUI
+#if canImport(MobileVLCKit)
+import MobileVLCKit
+#elseif canImport(VLCKit)
 import VLCKit
+#endif
 import AVFoundation
 
 /// 全屏播放器（SwiftUI + VLCKit 渲染）

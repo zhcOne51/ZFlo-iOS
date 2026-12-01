@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(MobileVLCKit)
+import MobileVLCKit
+#elseif canImport(VLCKit)
 import VLCKit
+#endif
 
 /// 缩略图服务：VLC MediaThumbnailer 后台截帧，缓存到 Thumbs 目录
 /// 对标桌面 ThumbnailService（ffmpeg 截帧 → 缓存）

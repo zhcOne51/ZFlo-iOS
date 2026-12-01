@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(MobileVLCKit)
+import MobileVLCKit
+#elseif canImport(VLCKit)
 import VLCKit
+#endif
 import Combine
 
 /// VLC 播放器封装：状态机 + 事件桥接

@@ -8,7 +8,8 @@ platform :ios, '16.0'
 
 target 'ZFlo' do
   use_frameworks!
-  pod 'VLCKit', '~> 3.7.3'
+  # iOS 版是 MobileVLCKit（CocoaPods 上的 VLCKit 3.7.x 是 macOS 版）
+  pod 'MobileVLCKit', '~> 3.7.3'
   pod 'GRDB.swift', '~> 6.24'
 end
 

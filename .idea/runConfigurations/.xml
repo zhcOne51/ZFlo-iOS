@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="未命名" type="SwiftRunPackage" nameIsGenerated="true">
+    <method v="2">
+      <option name="noctule.beforeRun.build" enabled="true" />
+    </method>
+  </configuration>
+</component>
