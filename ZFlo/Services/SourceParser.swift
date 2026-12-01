@@ -215,8 +215,8 @@ enum SourceParser {
             text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
         }
         text = text.replacingOccurrences(of: "\r", with: "")
-        text = text.replacingOccurrences(of: "[ \t\f\v]+", with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"[ \t\f\v]+"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
     }
 
