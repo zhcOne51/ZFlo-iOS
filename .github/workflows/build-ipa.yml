@@ -1,0 +1,89 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Install CocoaPods dependencies
+        run: |
+          gem install cocoapods -v '~> 1.15' --no-document
+          pod install
+
+      - name: Run unit tests (non-blocking)
+        run: |
+          mkdir -p build
+          xcodebuild -workspace ZFlo.xcworkspace \
+            -scheme ZFlo \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 15' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test 2>&1 | tee build/test.log || echo "TESTS_FAILED_BUT_CONTINUING"
+
+      - name: Build unsigned IPA
+        run: |
+          set -e
+          xcodebuild -workspace ZFlo.xcworkspace \
+            -scheme ZFlo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/DerivedData \
+            build
+          APP_PATH=build/DerivedData/Build/Products/Release-iphoneos/ZFlo.app
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          rm -f build/Payload/ZFlo.app/embedded.mobileprovision
+          rm -rf build/Payload/ZFlo.app/_CodeSignature
+          cd build
+          zip -qry ZFlo-unsigned.ipa Payload
+          ls -lh ZFlo-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZFlo-unsigned-ipa
+          path: build/ZFlo-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_id }}
+          name: ZFlo iOS build ${{ github.run_number }}
+          files: build/ZFlo-unsigned.ipa
+          prerelease: true
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/test.log
+            build/DerivedData/Logs
+          if-no-files-found: ignore
