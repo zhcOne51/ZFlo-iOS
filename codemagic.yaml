@@ -56,10 +56,3 @@ workflows:
     artifacts:
       - build/ZFlo-unsigned.ipa
       - build/test.log
-    publishing:
-      email:
-        recipients:
-          - zhcOne51@users.noreply.github.com
-        notify:
-          success: true
-          failure: true
