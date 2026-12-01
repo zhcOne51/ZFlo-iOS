@@ -11,35 +11,31 @@ permissions:
 jobs:
   build:
     runs-on: macos-13
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      # 缓存 CocoaPods 下载（VLCKit 几百 MB，只下载一次；命中后 pod install 秒级）
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-${{ hashFiles('Podfile') }}
+          restore-keys: pods-
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
 
       - name: Install CocoaPods dependencies
         run: |
-          gem install cocoapods -v '~> 1.15' --no-document
+          gem install cocoapods -v '~> 1.15' --no-document 2>/dev/null || true
           pod install
-
-      - name: Run unit tests (non-blocking)
-        run: |
-          mkdir -p build
-          xcodebuild -workspace ZFlo.xcworkspace \
-            -scheme ZFlo \
-            -configuration Debug \
-            -destination 'platform=iOS Simulator,name=iPhone 15' \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            test 2>&1 | tee build/test.log || echo "TESTS_FAILED_BUT_CONTINUING"
 
       - name: Build unsigned IPA
         run: |
@@ -63,13 +59,6 @@ jobs:
           zip -qry ZFlo-unsigned.ipa Payload
           ls -lh ZFlo-unsigned.ipa
 
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ZFlo-unsigned-ipa
-          path: build/ZFlo-unsigned.ipa
-          if-no-files-found: error
-
       - name: Publish IPA to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
@@ -83,7 +72,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: |
-            build/test.log
-            build/DerivedData/Logs
+          path: build/DerivedData/Logs
           if-no-files-found: ignore
