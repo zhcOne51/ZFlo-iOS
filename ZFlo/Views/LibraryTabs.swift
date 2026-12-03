@@ -174,6 +174,7 @@ struct FavoritesView: View {
 struct StatsView: View {
     @State private var stats = PlayStatsPayload()
     @State private var topVideos: [(name: String, count: Int, duration: Double)] = []
+    @State private var showingSettings = false
 
     var body: some View {
         NavigationStack {
@@ -212,6 +213,16 @@ struct StatsView: View {
                 .padding()
             }
             .navigationTitle("统计")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showingSettings = true } label: {
+                        Image(systemName: "gearshape.fill")
+                    }
+                }
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView()
+            }
             .onAppear(perform: load)
         }
     }

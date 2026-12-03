@@ -34,6 +34,11 @@ final class SourceService {
         request.timeoutInterval = timeout
         request.httpMethod = "GET"
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+        // 采集站会拒绝 CFNetwork 默认 UA（返回 403/空），必须伪装浏览器
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                             forHTTPHeaderField: "User-Agent")
+        }
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         // 桌面端特意不注入 Referer（与 LibreTV 探活一致，避免被反爬误判）
@@ -67,15 +72,21 @@ final class SourceService {
         }
     }
 
-    /// 构造采集接口分页 URL（对齐 buildSourceRequestUrl）
+    /// 构造采集接口分页 URL（对齐桌面 buildSourceRequestUrl）
+    /// 关键：采集接口必须带 `ac=detail`，否则返回网站首页而非 JSON 数据
     private func buildSourceRequestUrl(raw: String, page: Int?) -> String {
-        guard let page else { return raw }
+        guard SourceParser.isCollectorUrl(raw) else { return raw }
         guard let url = URL(string: raw) else { return raw }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         var items = components?.queryItems ?? []
-        items.append(URLQueryItem(name: "pg", value: "\(page)"))
+        if !items.contains(where: { $0.name == "ac" }) {
+            items.append(URLQueryItem(name: "ac", value: "detail"))
+        }
         if !items.contains(where: { $0.name == "at" }) {
             items.append(URLQueryItem(name: "at", value: "json"))
+        }
+        if let page {
+            items.append(URLQueryItem(name: "pg", value: "\(page)"))
         }
         components?.queryItems = items
         return components?.url?.absoluteString ?? raw
@@ -87,14 +98,18 @@ final class SourceService {
     @discardableResult
     func refresh(source: SourceItem, force: Bool = false) async -> SourceRefreshResult {
         let now = Date().timeIntervalSince1970
-        let ttl = Double(min(60, 24 * 60)) * 60 // 缓存 TTL 上限 24h
+        // 读取设置页的源管理偏好
+        let defaults = UserDefaults.standard
+        let cacheEnabled = (defaults.object(forKey: "zflo.sourceCacheEnabled") as? Bool) ?? true
+        let ttlMinutes = (defaults.object(forKey: "zflo.sourceCacheTtl") as? Int) ?? 30
+        let ttl = Double(max(1, ttlMinutes)) * 60
         let headersKey = try? JSONSerialization.data(withJSONObject: source.headers).base64EncodedString()
 
         cacheLock.lock()
         let cached = cache[source.id]
         cacheLock.unlock()
 
-        if let cached, !force, now - cached.at < ttl,
+        if cacheEnabled, let cached, !force, now - cached.at < ttl,
            cached.url == source.url, cached.headersKey == headersKey {
             return SourceRefreshResult(sourceId: source.id, itemCount: cached.total ?? cached.entries.count, updatedAt: cached.at)
         }

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 媒体库主页：全部 / 最近 / 文件夹 / 片源
 struct LibraryView: View {
@@ -45,7 +46,22 @@ struct LibraryView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingImport) { ImportPicker(onImport: importFiles) }
+        .fileImporter(isPresented: $showingImport,
+                      allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .data],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                for url in urls {
+                    let accessing = url.startAccessingSecurityScopedResource()
+                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                    if let dest = FileSystem.importFile(from: url, originalName: url.lastPathComponent) {
+                        importFiles(url: dest, name: url.lastPathComponent)
+                    }
+                }
+            case .failure:
+                break
+            }
+        }
         .sheet(isPresented: $showingSearch) {
             SearchView(videos: videos)
         }
@@ -237,39 +253,6 @@ struct SourceVideoRow: View {
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Color.surfaceElevated, in: Capsule())
                     .foregroundColor(.textSecondary)
-            }
-        }
-    }
-}
-
-/// 文件导入（UIDocumentPicker）
-struct ImportPicker: UIViewControllerRepresentable {
-    let onImport: (URL, String) -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .mpeg2Video, .data])
-        picker.allowsMultipleSelection = true
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let parent: ImportPicker
-        init(_ parent: ImportPicker) { self.parent = parent }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            for url in urls {
-                // 复制进沙盒（security-scoped 重启失效）
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                let name = url.lastPathComponent
-                if let dest = FileSystem.importFile(from: url, originalName: name) {
-                    parent.onImport(dest, name)
-                }
             }
         }
     }

@@ -11,7 +11,7 @@ struct VideoCard: View {
         VStack(alignment: .leading, spacing: 4) {
             ZStack {
                 RoundedRectangle(cornerRadius: Thumb.corner)
-                    .fill(Color.surfaceElevated)
+                    .fill(.ultraThinMaterial)
                 if let thumb {
                     Image(uiImage: thumb)
                         .resizable()

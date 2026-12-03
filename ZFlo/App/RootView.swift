@@ -1,11 +1,28 @@
 import SwiftUI
-import Combine
+import UIKit
 
 struct RootView: View {
     @EnvironmentObject var appState: AppState
     @State private var tab: Tab = .library
-    @State private var showingSettings = false
-    @State private var playRequestCancellable: AnyCancellable?
+
+    init() {
+        // 液态玻璃风格：TabBar / NavigationBar 半透明毛玻璃
+        let tabAppearance = UITabBarAppearance()
+        tabAppearance.configureWithTransparentBackground()
+        tabAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        tabAppearance.backgroundColor = UIColor(white: 0.06, alpha: 0.35)
+        UITabBar.appearance().standardAppearance = tabAppearance
+        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
+
+        let navAppearance = UINavigationBarAppearance()
+        navAppearance.configureWithTransparentBackground()
+        navAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
+        navAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
+        UINavigationBar.appearance().standardAppearance = navAppearance
+        UINavigationBar.appearance().scrollEdgeAppearance = navAppearance
+        UINavigationBar.appearance().compactAppearance = navAppearance
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -26,20 +43,6 @@ struct RootView: View {
                     .tabItem { Label("统计", systemImage: "chart.bar") }
                     .tag(Tab.stats)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // 设置入口固定放底部（跟 TabBar 并列）
-                HStack {
-                    Spacer()
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "gearshape.fill")
-                            .font(.title3)
-                            .foregroundColor(.textSecondary)
-                            .padding(8)
-                    }
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 4)
-                }
-            }
             .tint(Color.accent)
 
             // 底部 mini 播放条（正在播放时）
@@ -52,17 +55,9 @@ struct RootView: View {
         .fullScreenCover(item: $appState.player, content: { player in
             PlayerView(presentation: player)
         })
-        .sheet(isPresented: $showingSettings) {
-            SettingsView()
-        }
         .preferredColorScheme(.dark)
         .onChange(of: appState.currentTab) { newTab in
             tab = newTab
-        }
-        .onAppear {
-            if playRequestCancellable == nil {
-                playRequestCancellable = NotificationCenter.observePlayRequests(using: appState)
-            }
         }
     }
 }

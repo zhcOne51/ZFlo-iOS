@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import Combine
 
-/// 设置页：解析链接 / 媒体库管理 / 关于
+/// 设置页：解析链接 / 源管理偏好 / 媒体库管理 / 关于
 struct SettingsView: View {
     @State private var parseURL = ""
     @State private var parsing = false
@@ -11,6 +11,11 @@ struct SettingsView: View {
     @State private var showingParser = false
     @State private var mediaCount = 0
     @State private var storageUsed = ""
+
+    // 源管理偏好（持久化）
+    @AppStorage("zflo.sourceConcurrency") private var sourceConcurrency = 4
+    @AppStorage("zflo.sourceCacheEnabled") private var sourceCacheEnabled = true
+    @AppStorage("zflo.sourceCacheTtl") private var sourceCacheTtl = 30
 
     var body: some View {
         NavigationStack {
@@ -29,6 +34,22 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(parseURL.isEmpty || parsing)
+                }
+
+                Section("源管理") {
+                    Picker("并发请求数", selection: $sourceConcurrency) {
+                        ForEach([2, 3, 4, 5, 6, 8], id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    Toggle("启用源缓存", isOn: $sourceCacheEnabled)
+                    Picker("缓存有效期", selection: $sourceCacheTtl) {
+                        Text("5 分钟").tag(5)
+                        Text("15 分钟").tag(15)
+                        Text("30 分钟").tag(30)
+                        Text("1 小时").tag(60)
+                        Text("6 小时").tag(360)
+                        Text("24 小时").tag(1440)
+                    }
+                    .disabled(!sourceCacheEnabled)
                 }
 
                 Section("媒体库") {
@@ -160,13 +181,8 @@ struct ParserResultView: View {
             referer: video.headers["Referer"]
         )
         let presentation = PlayerPresentation(video: vf, queue: [vf])
+        appState.player = presentation
         dismiss()
-        // 通过 appState 弹出播放器
-        DispatchQueue.main.async {
-            // RootView 通过 AppState.player 响应
-            // 此处由调用方注入（简化：设置页不持有 appState，改通知）
-            NotificationCenter.default.post(name: .zfloPlayRequest, object: presentation)
-        }
     }
 
     private func icon(for type: String) -> String {
