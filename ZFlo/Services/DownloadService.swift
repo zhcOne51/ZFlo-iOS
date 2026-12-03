@@ -32,9 +32,10 @@ final class DownloadService: NSObject, ObservableObject {
             updatedAt: Date().timeIntervalSince1970
         )
         insert(task)
+        start(taskID: task.id)
     }
 
-    func addHLS(url: String, name: String, referer: String?) {
+    func addHLS(url: String, name: String, referer: String?, headers: [String: String]? = nil) {
         let dest = FileSystem.downloadsDir.appendingPathComponent(sanitize(name))
         let task = DownloadTask(
             id: UUID().uuidString,
@@ -43,10 +44,12 @@ final class DownloadService: NSObject, ObservableObject {
             kind: "hls",
             destPath: dest.path,
             referer: referer,
+            headers: headers ?? [:],
             createdAt: Date().timeIntervalSince1970,
             updatedAt: Date().timeIntervalSince1970
         )
         insert(task)
+        start(taskID: task.id)
     }
 
     private func insert(_ task: DownloadTask) {
@@ -56,7 +59,14 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     func reload() {
-        tasks = (try? Database.shared.dbQueue.read { db in try DownloadTask.fetchAll(db) }) ?? []
+        let list = (try? Database.shared.dbQueue.read { db in try DownloadTask.fetchAll(db) }) ?? []
+        if Thread.isMainThread {
+            tasks = list
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.tasks = list
+            }
+        }
     }
 
     func start(taskID: String) {
@@ -200,7 +210,15 @@ final class DownloadService: NSObject, ObservableObject {
             t.updatedAt = Date().timeIntervalSince1970
             update(t)
         }
-        activeTasks[taskID] = nil
+        clearActive(taskID: taskID)
+    }
+
+    private func clearActive(taskID: String) {
+        if Thread.isMainThread {
+            activeTasks[taskID] = nil
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.activeTasks[taskID] = nil }
+        }
     }
 
     private func downloadWhole(taskID: String, task: DownloadTask, headers: [String: String]) async {
@@ -222,7 +240,7 @@ final class DownloadService: NSObject, ObservableObject {
         } catch {
             fail(taskID: taskID, error: error.localizedDescription)
         }
-        activeTasks[taskID] = nil
+        clearActive(taskID: taskID)
     }
 
     // MARK: - HLS 下载（拉 m3u8 → 并发分段 → 合并）
@@ -304,7 +322,7 @@ final class DownloadService: NSObject, ObservableObject {
         task.totalSize = total
         task.updatedAt = Date().timeIntervalSince1970
         update(task)
-        activeTasks[taskID] = nil
+        clearActive(taskID: taskID)
     }
 
     /// 解析 m3u8 分片 URL（对齐 FfmpegHlsDownloader / HlsSegmentDownloader）
@@ -386,6 +404,6 @@ final class DownloadService: NSObject, ObservableObject {
             t.errorText = error
             update(t)
         }
-        activeTasks[taskID] = nil
+        clearActive(taskID: taskID)
     }
 }

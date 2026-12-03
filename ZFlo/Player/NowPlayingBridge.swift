@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import MediaPlayer
 import AVFoundation
 
@@ -8,6 +9,7 @@ final class NowPlayingBridge {
 
     private var engine: PlayerEngine?
     private let commandCenter = MPRemoteCommandCenter.shared()
+    private var commandsRegistered = false
 
     private init() {}
 
@@ -24,6 +26,8 @@ final class NowPlayingBridge {
     }
 
     private func setupCommandCenter() {
+        guard !commandsRegistered else { return }
+        commandsRegistered = true
         commandCenter.playCommand.addTarget { [weak self] _ in
             self?.engine?.resume()
             return .success

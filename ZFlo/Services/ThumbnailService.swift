@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import UIKit
+import CryptoKit
 
 /// 缩略图服务：AVAssetImageGenerator 截帧，缓存到 Thumbs 目录
 /// （MobileVLCKit 无 MediaThumbnailer；AVFoundation 对 mp4/mov/m4v 有效，
@@ -14,8 +15,14 @@ final class ThumbnailService {
 
     private init() {}
 
+    /// 用 SHA256 做缓存文件名，避免 URL/路径里的特殊字符与超长文件名
+    private func cacheKey(for video: VideoFile) -> String {
+        let digest = SHA256.hash(data: Data(video.id.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     func thumbURL(for video: VideoFile) -> URL? {
-        let path = FileSystem.thumbPath(for: video.id.replacingOccurrences(of: "/", with: "_"))
+        let path = FileSystem.thumbPath(for: cacheKey(for: video))
         return FileManager.default.fileExists(atPath: path.path) ? path : nil
     }
 
@@ -48,10 +55,12 @@ final class ThumbnailService {
 
     /// 同步截帧（在 queue 后台线程执行）。返回缓存文件 URL 或 nil
     private func generateSync(video: VideoFile) -> URL? {
-        let dest = FileSystem.thumbPath(for: video.id.replacingOccurrences(of: "/", with: "_"))
+        let dest = FileSystem.thumbPath(for: cacheKey(for: video))
         // 仅本地文件可截帧（网络流走远程封面，不在这里）
         guard !video.isSource else { return nil }
-        let fileURL = URL(fileURLWithPath: video.path)
+        let access = FileSystem.beginAccess(for: video.path)
+        defer { access.stop() }
+        let fileURL = access.url
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
 
         let asset = AVAsset(url: fileURL)

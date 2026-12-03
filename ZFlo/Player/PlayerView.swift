@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 #if canImport(MobileVLCKit)
 import MobileVLCKit
 #elseif canImport(VLCKit)
@@ -10,6 +11,8 @@ import AVFoundation
 /// 手势：点击显隐控制条 / 双击左右快进后退 / 上下滑音量亮度 / 左右滑 seek
 struct PlayerView: View {
     @ObservedObject var presentation: PlayerPresentation
+    var closeOnDisappear: Bool = false
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
 
     @State private var controlsVisible = true
@@ -51,8 +54,12 @@ struct PlayerView: View {
                         .font(.callout)
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
-                    Button("关闭") { dismiss() }
-                        .buttonStyle(.borderedProminent)
+                    HStack(spacing: 12) {
+                        Button("重试") { presentation.retry() }
+                            .buttonStyle(.bordered)
+                        Button("关闭") { closePlayer() }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
                 .padding()
             }
@@ -79,13 +86,18 @@ struct PlayerView: View {
         .statusBarHidden(controlsVisible)
         .onAppear {
             presentation.startPlayback()
+            presentation.engine.mediaPlayer.audio?.volume = Int32(volume * 100)
             scheduleHide()
             // 防止息屏
             UIApplication.shared.isIdleTimerDisabled = true
         }
         .onDisappear {
+            // 只停止息屏保护；收起全屏时继续在 mini 播放条播放，
+            // 真正结束播放由顶部关闭按钮 / mini bar 关闭按钮触发。
             UIApplication.shared.isIdleTimerDisabled = false
-            presentation.close()
+            if closeOnDisappear {
+                presentation.close()
+            }
         }
     }
 
@@ -120,6 +132,13 @@ struct PlayerView: View {
                 }
             } label: {
                 Image(systemName: "camera")
+                    .foregroundColor(.white)
+                    .padding(10)
+            }
+            Button {
+                closePlayer()
+            } label: {
+                Image(systemName: "xmark")
                     .foregroundColor(.white)
                     .padding(10)
             }
@@ -258,6 +277,12 @@ struct PlayerView: View {
             }
     }
 
+    private func closePlayer() {
+        presentation.close()
+        onClose?()
+        dismiss()
+    }
+
     private func doubleTap() {
         // 双击：快进 10s（简化；左右侧区分见 dragGesture）
         presentation.engine.seekRelative(10)
@@ -306,7 +331,11 @@ struct VLCVideoViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        player.mediaPlayer.drawable = uiView
+        // 每 0.5s 进度刷新都会触发 updateUIView；重复 setDrawable 会重建视频输出，
+        // 导致播放卡顿/黑屏，只在 drawable 变化时赋值。
+        if (player.mediaPlayer.drawable as? UIView) !== uiView {
+            player.mediaPlayer.drawable = uiView
+        }
     }
 }
 

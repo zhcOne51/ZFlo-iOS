@@ -19,6 +19,7 @@ struct VideoFile: Codable, FetchableRecord, PersistableRecord, Equatable {
     var isHls: Bool = false
     var isDash: Bool = false
     var referer: String? = nil
+    var userAgent: String? = nil
     var remarks: String? = nil
     var resolutionLabel: String? = nil
     var sourceItemId: String? = nil
@@ -81,6 +82,9 @@ struct SourceItem: Codable, FetchableRecord, PersistableRecord, Equatable {
     var updatedAt: Double = 0
 
     static let databaseTableName = "sources"
+
+    /// 订阅型源：内容是一份「源清单」，刷新时同步派生源
+    var isSubscription: Bool { type == "subscription" }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, type, url, group, enabled, status, lastUpdated, itemCount
@@ -225,4 +229,28 @@ struct SearchHistory: Codable, FetchableRecord, MutablePersistableRecord, Equata
 
     static let databaseTableName = "search_history"
     static let databasePrimaryKey: [String] = ["id"]
+}
+
+// MARK: - 已授权的媒体文件夹（安全作用域书签，重启后仍可访问）
+
+struct LibraryFolder: Codable, Identifiable, Equatable {
+    var id: String = ""
+    var name: String = ""
+    /// 展示/匹配用路径（书签解析后的真实路径）
+    var path: String = ""
+    var bookmark: Data = Data()
+    var addedAt: Double = 0
+
+    static func == (lhs: LibraryFolder, rhs: LibraryFolder) -> Bool {
+        lhs.id == rhs.id && lhs.path == rhs.path && lhs.bookmark == rhs.bookmark
+    }
+}
+
+// MARK: - 便捷协议
+
+extension VideoFile: Identifiable {}
+extension SourceItem: Identifiable {}
+extension Playlist: Identifiable {}
+extension LibraryFolder: Hashable {
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }

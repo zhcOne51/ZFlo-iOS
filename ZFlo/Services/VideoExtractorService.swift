@@ -1,11 +1,14 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// 联网解析：从视频页 URL 提取可播地址
 /// 对标 VideoExtractor.ts 的 builtin 路径（非 yt-dlp）
 final class VideoExtractorService {
     static let shared = VideoExtractorService()
 
-    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    static let userAgent = HTTPClient.desktopUserAgent
     static let maxRedirects = 10
 
     struct ExtractedVideo {
@@ -31,17 +34,11 @@ final class VideoExtractorService {
 
     // MARK: - HTTP 工具
 
-    private func fetch(url: String, headers: [String: String], timeout: TimeInterval = 30) async -> String? {
-        guard let u = URL(string: url) else { return nil }
-        var request = URLRequest(url: u)
-        request.timeoutInterval = timeout
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+    private func fetch(url: String, headers: [String: String], timeout: TimeInterval = 20) async -> String? {
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+            var merged = headers
+            if merged["Referer"] == nil { merged["Referer"] = url }
+            return try await HTTPClient.shared.text(url: url, headers: merged, timeout: timeout)
         } catch {
             return nil
         }
@@ -49,44 +46,61 @@ final class VideoExtractorService {
 
     /// Range 探测 Content-Type（对齐 fetchContentType）
     private func fetchContentType(url: String, timeout: TimeInterval = 10) async -> String? {
-        guard let u = URL(string: url) else { return nil }
-        var request = URLRequest(url: u)
-        request.timeoutInterval = timeout
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            let ct = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
-            return ct?.lowercased()
-        } catch {
-            return nil
+        // 先 HEAD；部分站点不支持 HEAD 再退回 Range
+        if let response = try? await HTTPClient.shared.request(
+            url: url,
+            headers: ["Accept": "*/*", "Range": "bytes=0-0"],
+            timeout: timeout,
+            method: "HEAD"
+        ), let ct = response.headers.first(where: { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame })?.value {
+            return ct.lowercased()
         }
+        if let response = try? await HTTPClient.shared.request(
+            url: url,
+            headers: ["Accept": "*/*", "Range": "bytes=0-0"],
+            timeout: timeout
+        ), let ct = response.headers.first(where: { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame })?.value {
+            return ct.lowercased()
+        }
+        return nil
     }
 
     // MARK: - 判断（对齐 isDirectVideoUrl / isVideoUrl / detectVideoType）
 
-    private let videoExts: [String] = [".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m4v", ".mpg", ".mpeg", ".ogg", ".ogv"]
+    private let videoExts: [String] = [".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".avi", ".mov",
+                                       ".flv", ".ts", ".m4v", ".mpg", ".mpeg", ".ogg", ".ogv"]
 
     private func isDirectVideoUrl(_ url: String) -> Bool {
-        guard let u = URL(string: url) else { return false }
+        let raw = SourceParser.normalizeEmbeddedURL(url)
+        guard let u = URL(string: raw) else { return false }
         let path = u.path.lowercased()
         return videoExts.contains { path.hasSuffix($0) }
     }
 
     func isVideoUrl(_ url: String) -> Bool {
-        let lower = url.lowercased()
+        let lower = SourceParser.normalizeEmbeddedURL(url).lowercased()
         if videoExts.contains(where: { lower.contains($0) }) { return true }
         return lower.contains("video") || lower.contains("stream") || lower.contains("play") || lower.contains("media")
     }
 
+    /// JSON 递归提取时用的严格判定：必须是 http(s) 且带媒体扩展名/流关键字，
+    /// 避免把 `"mediaType":"video"` 这类普通字段当成播放地址。
+    private func isLikelyMediaURL(_ raw: String) -> Bool {
+        let lower = SourceParser.normalizeEmbeddedURL(raw).lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
+        if videoExts.contains(where: { lower.contains($0) }) { return true }
+        return lower.contains("m3u8") || lower.contains("stream") || lower.contains("playurl") || lower.contains("play_url")
+    }
+
     private func detectVideoType(_ url: String, defaultType: String) -> String {
-        let lower = url.lowercased()
+        let lower = SourceParser.normalizeEmbeddedURL(url).lowercased()
         if lower.contains(".m3u8") || lower.contains("m3u8?") { return "hls" }
         if lower.contains(".mpd") || lower.contains("mpd?") { return "dash" }
         if lower.contains(".mp4") { return "mp4" }
         if lower.contains(".webm") { return "webm" }
         if lower.contains(".mkv") { return "direct" }
+        if lower.contains(".flv") { return "direct" }
+        if lower.contains(".ts") { return "direct" }
         return defaultType
     }
 
@@ -101,65 +115,70 @@ final class VideoExtractorService {
     // MARK: - 提取入口（对齐 extractFromUrl 的 builtin 路径）
 
     func extractFromUrl(_ url: String) async -> WebpageVideoInfo {
-        var result = WebpageVideoInfo(videos: [], source: url)
+        var target = SourceParser.normalizeEmbeddedURL(url)
+        // b23.tv 等 B 站短链先跟随重定向，否则 extractIds 拿不到 BV 号
+        if target.contains("b23.tv") {
+            if let resolved = await resolveShortUrl(target) { target = resolved }
+        }
+        var result = WebpageVideoInfo(videos: [], source: target)
 
         // 1) 直链快速路径
-        if isDirectVideoUrl(url) {
-            let type = detectVideoType(url, defaultType: "direct")
-            let referer = getRefererFromHost(url)
-            var headers: [String: String] = [:]
+        if isDirectVideoUrl(target) {
+            let type = detectVideoType(target, defaultType: "direct")
+            let referer = getRefererFromHost(target)
+            var headers: [String: String] = ["User-Agent": Self.userAgent]
             if let referer { headers["Referer"] = referer }
-            result.videos.append(ExtractedVideo(url: url, type: type, headers: headers))
-            result.title = extractFilenameFromUrl(url)
+            result.videos.append(ExtractedVideo(url: target, type: type, headers: headers))
+            result.title = extractFilenameFromUrl(target)
             return result
         }
 
         // 1.5) Content-Type 探测
-        if let ct = await fetchContentType(url: url), isVideoContentType(ct) {
-            let type = detectTypeFromContentType(ct, url: url)
-            let referer = getRefererFromHost(url)
-            var headers: [String: String] = [:]
+        if let ct = await fetchContentType(url: target), isVideoContentType(ct) {
+            let type = detectTypeFromContentType(ct, url: target)
+            let referer = getRefererFromHost(target)
+            var headers: [String: String] = ["User-Agent": Self.userAgent]
             if let referer { headers["Referer"] = referer }
-            result.videos.append(ExtractedVideo(url: url, type: type, headers: headers))
-            result.title = extractFilenameFromUrl(url)
+            result.videos.append(ExtractedVideo(url: target, type: type, headers: headers))
+            result.title = extractFilenameFromUrl(target)
             return result
         }
 
-        // 1.8) B 站优先（fnval=1 MP4 合流）
-        if url.contains("bilibili.com") || url.contains("b23.tv") {
-            let biliVideos = await BilibiliExtractor.extract(url: url, html: "")
+        // 1.8) B 站优先（需要 view API 的 cid + playurl fnval=1）
+        if target.contains("bilibili.com") || target.contains("b23.tv") {
+            let html = await fetch(url: target, headers: [:])
+            let biliVideos = await BilibiliExtractor.extract(url: target, html: html ?? "")
             if !biliVideos.isEmpty {
                 result.videos = biliVideos
-                result.title = extractFilenameFromUrl(url)
+                result.title = extractTitle(html ?? "") ?? extractFilenameFromUrl(target)
                 return result
             }
         }
 
         // 2) 平台特判（腾讯 / abyss / youtube / vimeo / 短链）
-        if let platformVideos = await extractPlatformVideos(url: url) {
+        if let platformVideos = await extractPlatformVideos(url: target) {
             result.videos = platformVideos
             return result
         }
 
         // 3) 通用提取：抓 HTML → 正则扫
-        guard let html = await fetch(url: url, headers: [:]) else {
+        guard let html = await fetch(url: target, headers: [:]) else {
             return result
         }
-        result.title = extractTitle(html) ?? extractFilenameFromUrl(url)
+        result.title = extractTitle(html) ?? extractFilenameFromUrl(target)
         result.description = extractDescription(html)
-        result.thumbnail = extractThumbnail(html, baseUrl: url)
+        result.thumbnail = extractThumbnail(html, baseUrl: target)
 
-        let videos = extractGeneric(html: html, baseUrl: url)
-        if videos.isEmpty {
-            // iframe embeds
-            let iframes = extractIframeEmbeds(html, baseUrl: url)
-            for iframeUrl in iframes {
-                if let iframeHtml = await fetch(url: iframeUrl, headers: [:]) {
-                    result.videos.append(contentsOf: extractGeneric(html: iframeHtml, baseUrl: iframeUrl))
-                }
+        result.videos = extractGeneric(html: html, baseUrl: target)
+
+        // iframe/embed 本身就是播放器页面，不能当作可播视频；递归抓取其 HTML。
+        // 即使主页面已匹配到地址也继续尝试，影视站常常只在 iframe 里放真实 m3u8。
+        let iframes = extractIframeEmbeds(html, baseUrl: target).filter { SourceParser.isHTTP($0) }
+        var seenIframes = Set<String>()
+        for iframeUrl in iframes.prefix(8) where seenIframes.insert(iframeUrl).inserted {
+            if let iframeHtml = await fetch(url: iframeUrl, headers: ["Referer": target]) {
+                result.videos.append(contentsOf: extractGeneric(html: iframeHtml, baseUrl: iframeUrl))
             }
-        } else {
-            result.videos = videos
         }
 
         result.videos = deduplicateVideos(result.videos)
@@ -167,17 +186,17 @@ final class VideoExtractorService {
     }
 
     private func extractPlatformVideos(url: String) async -> [ExtractedVideo]? {
-        // 平台级提取：腾讯 / abyss / youtube / vimeo
+        // 腾讯 / abyss / youtube / vimeo
         if url.contains("v.qq.com") || url.contains("qq.com") {
             if let html = await fetch(url: url, headers: [:]) {
-                let videos = TencentExtractor.extract(html: html, url: url)
+                let videos = await TencentExtractor.extract(html: html, url: url)
                 if !videos.isEmpty { return videos }
             }
         }
         if url.contains("abyss.to") || url.contains("abyss.zone") || url.contains("abyss.site") ||
             url.contains("abyss7.") || url.contains("abyssfamily.") || url.contains("abysship.") {
             if let html = await fetch(url: url, headers: [:]) {
-                let videos = AbyssExtractor.extract(html: html, url: url)
+                let videos = await AbyssExtractor.extract(html: html, url: url)
                 if !videos.isEmpty { return videos }
             }
         }
@@ -194,7 +213,8 @@ final class VideoExtractorService {
             }
         }
         // 短链
-        if url.contains("short.icu") || url.contains("bit.ly") || url.contains("goo.gl") || url.contains("tinyurl.com") || url.contains("t.co") {
+        if url.contains("short.icu") || url.contains("bit.ly") || url.contains("goo.gl") ||
+            url.contains("tinyurl.com") || url.contains("t.co") {
             if let resolved = await resolveShortUrl(url) {
                 if let html = await fetch(url: resolved, headers: [:]) {
                     let videos = extractGeneric(html: html, baseUrl: resolved)
@@ -221,16 +241,11 @@ final class VideoExtractorService {
         let defaultHeaders: [String: String] = ["Referer": baseUrl, "User-Agent": Self.userAgent]
 
         func add(_ rawUrl: String, type: String, headers: [String: String] = defaultHeaders) {
-            let url = resolveUrl(rawUrl, baseUrl: baseUrl)
-            guard !seen.contains(url) else { return }
+            let normalized = SourceParser.normalizeEmbeddedURL(rawUrl)
+            let url = resolveUrl(normalized, baseUrl: baseUrl)
+            guard url.hasPrefix("http"), !seen.contains(url) else { return }
             seen.insert(url)
             videos.append(ExtractedVideo(url: url, type: detectVideoType(url, defaultType: type), headers: headers))
-        }
-
-        // iframe / embed
-        let iframePattern = #"<(?:iframe|embed)[^>]+src\s*=\s*["']([^"']+)["']"#
-        for match in regexMatches(iframePattern, in: html) {
-            add(match, type: "direct")
         }
 
         let patterns: [(String, String)] = [
@@ -238,16 +253,22 @@ final class VideoExtractorService {
             (#"url\s*:\s*["']([^"']+\.(?:mpd)[^"']*)["']"#, "dash"),
             (#"["']([^"']+\.(?:m3u8)(?:\?[^"']*)?)["']"#, "hls"),
             (#"["']([^"']+\.(?:mpd)(?:\?[^"']*)?)["']"#, "dash"),
-            (#"src\s*=\s*["']([^"']+\.(?:mp4|webm|mkv|avi)(?:\?[^"']*)?)["']"#, "mp4"),
+            (#"src\s*=\s*["']([^"']+\.(?:mp4|webm|mkv|avi|flv|ts)(?:\?[^"']*)?)["']"#, "mp4"),
             (#"<source[^>]+src\s*=\s*["']([^"']+)["']"#, "direct"),
             (#"<video[^>]+src\s*=\s*["']([^"']+)["']"#, "direct"),
-            (#"["']([^"']+\.(?:mp4|webm|mkv)(?:\?[^"']*)?)["']"#, "mp4"),
+            (#"["']([^"']+\.(?:mp4|webm|mkv|flv)(?:\?[^"']*)?)["']"#, "mp4"),
             (#"videoUrl\s*[=:]\s*["']([^"']+)["']"#, "direct"),
             (#"video_url\s*[=:]\s*["']([^"']+)["']"#, "direct"),
             (#"playUrl\s*[=:]\s*["']([^"']+)["']"#, "direct"),
             (#"play_url\s*[=:]\s*["']([^"']+)["']"#, "direct"),
+            (#"playurl\s*[=:]\s*["']([^"']+)["']"#, "direct"),
             (#"streamUrl\s*[=:]\s*["']([^"']+)["']"#, "direct"),
-            (#"stream_url\s*[=:]\s*["']([^"']+)["']"#, "direct")
+            (#"stream_url\s*[=:]\s*["']([^"']+)["']"#, "direct"),
+            (#"file\s*:\s*["']([^"']+)["']"#, "direct"),
+            (#"data-src\s*=\s*["']([^"']+)["']"#, "direct"),
+            (#"data-video\s*=\s*["']([^"']+)["']"#, "direct"),
+            (#""video"\s*:\s*\{[^}]*"url"\s*:\s*"([^"]+)""#, "direct"),
+            (#""playurl"\s*:\s*"([^"]+)""#, "direct")
         ]
 
         for (pattern, type) in patterns {
@@ -256,24 +277,17 @@ final class VideoExtractorService {
             }
         }
 
-        // JSON 内嵌提取
-        let jsonPatterns = [
-            #"window\.__INITIAL_STATE__\s*=\s*({[^;]+});"#,
-            #"window\.__playinfo__\s*=\s*({[^;]+});"#,
-            #"var\s+videoData\s*=\s*({[^;]+});"#
-        ]
-        for pattern in jsonPatterns {
-            if let match = regexMatches(pattern, in: html).first {
-                if match.hasPrefix("{"), let data = match.data(using: .utf8),
-                   let json = try? JSONSerialization.jsonObject(with: data) {
-                    for video in extractVideosFromJson(json, baseUrl: baseUrl, headers: defaultHeaders, depth: 0) {
-                        if !seen.contains(video.url) {
-                            seen.insert(video.url)
-                            videos.append(video)
-                        }
-                    }
-                } else if !match.isEmpty {
-                    add(match, type: "direct")
+        // JSON 内嵌提取：大括号计数，避免嵌套 JSON 被正则截断
+        let jsonKeys = ["window.__INITIAL_STATE__", "window.__playinfo__", "window.videoData", "var videoData", "var videoConfig", "window.playerConfig"]
+        for key in jsonKeys {
+            guard let range = html.range(of: key) else { continue }
+            guard let jsonText = Self.extractJSONObject(after: range.upperBound, in: html),
+                  let json = SourceParser.jsonObject(from: jsonText) else { continue }
+            for video in extractVideosFromJson(json, baseUrl: baseUrl, headers: defaultHeaders, depth: 0) {
+                let normalized = SourceParser.normalizeEmbeddedURL(video.url)
+                if !seen.contains(normalized) {
+                    seen.insert(normalized)
+                    videos.append(video)
                 }
             }
         }
@@ -285,12 +299,14 @@ final class VideoExtractorService {
     func extractVideosFromJson(_ data: Any, baseUrl: String, headers: [String: String], depth: Int) -> [ExtractedVideo] {
         if depth > 10 { return [] }
         var videos: [ExtractedVideo] = []
-        let videoKeys = ["url", "src", "source", "playUrl", "play_url", "videoUrl", "video_url", "streamUrl", "stream_url", "m3u8", "mpd"]
+        let videoKeys = ["url", "src", "source", "playUrl", "play_url", "videoUrl", "video_url",
+                         "streamUrl", "stream_url", "m3u8", "mpd", "file"]
 
         if let s = data as? String {
-            if isVideoUrl(s) {
-                videos.append(ExtractedVideo(url: resolveUrl(s, baseUrl: baseUrl),
-                                             type: detectVideoType(s, defaultType: "direct"),
+            let normalized = SourceParser.normalizeEmbeddedURL(s)
+            if isLikelyMediaURL(normalized) {
+                videos.append(ExtractedVideo(url: resolveUrl(normalized, baseUrl: baseUrl),
+                                             type: detectVideoType(normalized, defaultType: "direct"),
                                              headers: headers))
             }
             return videos
@@ -305,15 +321,20 @@ final class VideoExtractorService {
 
         if let dict = data as? [String: Any] {
             for key in videoKeys {
-                if let value = dict[key] as? String, isVideoUrl(value) {
-                    var video = ExtractedVideo(url: resolveUrl(value, baseUrl: baseUrl),
-                                               type: detectVideoType(value, defaultType: "direct"),
-                                               headers: headers)
-                    if let q = dict["quality"] as? String { video.quality = q }
-                    if let w = dict["width"] as? Int, let h = dict["height"] as? Int {
-                        video.resolution = "\(w)x\(h)"
-                    } else if let r = dict["resolution"] as? String { video.resolution = r }
-                    videos.append(video)
+                if let value = dict[key] as? String {
+                    let normalized = SourceParser.normalizeEmbeddedURL(value)
+                    if isLikelyMediaURL(normalized) {
+                        var video = ExtractedVideo(url: resolveUrl(normalized, baseUrl: baseUrl),
+                                                   type: detectVideoType(normalized, defaultType: "direct"),
+                                                   headers: headers)
+                        if let q = dict["quality"] as? String { video.quality = q }
+                        if let w = dict["width"] as? Int, let h = dict["height"] as? Int {
+                            video.resolution = "\(w)x\(h)"
+                        } else if let r = dict["resolution"] as? String {
+                            video.resolution = r
+                        }
+                        videos.append(video)
+                    }
                 }
             }
             for (_, value) in dict {
@@ -328,15 +349,9 @@ final class VideoExtractorService {
         var out: [ExtractedVideo] = []
         for v in videos {
             let key = normalizeUrl(v.url)
-            if seen.contains(key) { continue }
+            guard !seen.contains(key) else { continue }
             seen.insert(key)
-            var merged = v
-            if let existing = out.firstIndex(where: { normalizeUrl($0.url) == key }) {
-                if v.quality != nil && out[existing].quality == nil { out[existing].quality = v.quality }
-                if v.resolution != nil && out[existing].resolution == nil { out[existing].resolution = v.resolution }
-                continue
-            }
-            out.append(merged)
+            out.append(v)
         }
         return out
     }
@@ -350,15 +365,16 @@ final class VideoExtractorService {
     // MARK: - 工具函数
 
     func resolveUrl(_ url: String, baseUrl: String) -> String {
-        if url.hasPrefix("//") {
-            guard let base = URL(string: baseUrl) else { return url }
-            return "\(base.scheme ?? "https"):\(url)"
+        let raw = SourceParser.normalizeEmbeddedURL(url)
+        if raw.hasPrefix("//") {
+            guard let base = URL(string: baseUrl) else { return raw }
+            return "\(base.scheme ?? "https"):\(raw)"
         }
-        if url.hasPrefix("/") {
-            guard let base = URL(string: baseUrl) else { return url }
-            return "\(base.scheme ?? "https")://\(base.host ?? "")\(url)"
+        if raw.hasPrefix("/") {
+            guard let base = URL(string: baseUrl) else { return raw }
+            return "\(base.scheme ?? "https")://\(base.host ?? "")\(raw)"
         }
-        guard let resolved = URL(string: url, relativeTo: URL(string: baseUrl))?.absoluteString else { return url }
+        guard let resolved = URL(string: raw, relativeTo: URL(string: baseUrl))?.absoluteString else { return raw }
         // 合并路径多余斜杠
         var out = resolved.replacingOccurrences(of: #"^(https?:\/\/)\/+"#, with: "$1", options: .regularExpression)
         out = out.replacingOccurrences(of: #"([^:])\/\/+"#, with: "$1/", options: .regularExpression)
@@ -433,69 +449,60 @@ final class VideoExtractorService {
         return t
     }
 
-    /// 短链解析：跟随重定向拿最终 URL
+    /// 短链解析：URLSession/HTTPClient 自动跟随 3xx，最终地址在 response.url 上
     private func resolveShortUrl(_ url: String) async -> String? {
-        guard let u = URL(string: url) else { return nil }
-        var request = URLRequest(url: u)
-        request.httpMethod = "HEAD"
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        var redirects = 0
-        var current = request
-        while redirects < Self.maxRedirects {
-            do {
-                let (_, response) = try await URLSession.shared.data(for: current)
-                if let http = response as? HTTPURLResponse {
-                    if (300..<400).contains(http.statusCode), let loc = http.value(forHTTPHeaderField: "Location") {
-                        guard let newURL = URL(string: loc, relativeTo: current.url)?.absoluteString else { return nil }
-                        current = URLRequest(url: URL(string: newURL)!)
-                        current.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-                        redirects += 1
-                        continue
-                    }
-                    return current.url?.absoluteString ?? url
-                }
-            } catch {
-                return nil
-            }
+        if let response = try? await HTTPClient.shared.request(url: url, timeout: 10, method: "HEAD"),
+           let final = response.finalURL?.absoluteString, final != url {
+            return final
+        }
+        if let response = try? await HTTPClient.shared.request(url: url, timeout: 10),
+           let final = response.finalURL?.absoluteString {
+            return final
         }
         return nil
     }
 
-    // MARK: - YouTube / Vimeo 提取（对齐 extractYouTube / extractVimeo）
+    // MARK: - YouTube / Vimeo 提取
 
     func extractYouTube(_ html: String) -> [ExtractedVideo] {
+        guard let range = html.range(of: "ytInitialPlayerResponse") else {
+            return extractGeneric(html: html, baseUrl: "https://www.youtube.com/")
+        }
+        guard let jsonText = Self.extractJSONObject(after: range.upperBound, in: html),
+              let data = jsonText.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let streaming = json["streamingData"] as? [String: Any] else {
+            return extractGeneric(html: html, baseUrl: "https://www.youtube.com/")
+        }
         var videos: [ExtractedVideo] = []
-        let pattern = #"ytInitialPlayerResponse\s*=\s*({.+?});"#
-        if let match = regexMatches(pattern, in: html).first,
-           let data = match.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let streaming = json["streamingData"] as? [String: Any] {
-            var formats: [[String: Any]] = (streaming["formats"] as? [[String: Any]]) ?? []
-            formats += (streaming["adaptiveFormats"] as? [[String: Any]]) ?? []
-            for fmt in formats {
-                if let url = fmt["url"] as? String {
-                    var v = ExtractedVideo(url: url, type: "mp4", headers: [:])
-                    if let q = fmt["qualityLabel"] as? String { v.quality = q }
-                    videos.append(v)
-                }
+        var formats: [[String: Any]] = (streaming["formats"] as? [[String: Any]]) ?? []
+        formats += (streaming["adaptiveFormats"] as? [[String: Any]]) ?? []
+        for fmt in formats {
+            if let url = fmt["url"] as? String {
+                var v = ExtractedVideo(url: url, type: "mp4", headers: ["User-Agent": Self.userAgent])
+                if let q = fmt["qualityLabel"] as? String { v.quality = q }
+                videos.append(v)
             }
         }
-        if videos.isEmpty { return extractGeneric(html: html, baseUrl: "https://www.youtube.com/") }
-        return videos
+        return videos.isEmpty ? extractGeneric(html: html, baseUrl: "https://www.youtube.com/") : videos
     }
 
     func extractVimeo(_ html: String) -> [ExtractedVideo] {
+        guard let range = html.range(of: "var config") ?? html.range(of: "window.playerConfig") else {
+            return extractGeneric(html: html, baseUrl: "https://vimeo.com/")
+        }
+        guard let jsonText = Self.extractJSONObject(after: range.upperBound, in: html),
+              let data = jsonText.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return extractGeneric(html: html, baseUrl: "https://vimeo.com/")
+        }
         var videos: [ExtractedVideo] = []
-        let pattern = #"var\s+config\s*=\s*({.+?});"#
-        if let match = regexMatches(pattern, in: html).first,
-           let data = match.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let request = json["request"] as? [String: Any],
+        if let request = json["request"] as? [String: Any],
            let files = request["files"] as? [String: Any],
            let progressive = files["progressive"] as? [[String: Any]] {
             for prog in progressive {
                 if let url = prog["url"] as? String {
-                    var v = ExtractedVideo(url: url, type: "mp4", headers: [:])
+                    var v = ExtractedVideo(url: url, type: "mp4", headers: ["User-Agent": Self.userAgent])
                     if let q = prog["quality"] as? String { v.quality = q }
                     if let w = prog["width"] as? Int, let h = prog["height"] as? Int {
                         v.resolution = "\(w)x\(h)"
@@ -504,19 +511,64 @@ final class VideoExtractorService {
                 }
             }
         }
-        if videos.isEmpty { return extractGeneric(html: html, baseUrl: "https://vimeo.com/") }
-        return videos
+        return videos.isEmpty ? extractGeneric(html: html, baseUrl: "https://vimeo.com/") : videos
     }
 
-    // MARK: - 正则工具
+    // MARK: - JSON / 正则工具
+
+    /// 从 `after` 位置开始找第一个 JSON 对象/数组，按括号计数返回完整文本。
+    /// 用于 window.__playinfo__ / ytInitialPlayerResponse / QZOutputJson 等嵌套 JSON。
+    static func extractJSONObject(after index: String.Index, in text: String) -> String? {
+        var i = index
+        while i < text.endIndex {
+            let ch = text[i]
+            if ch.isWhitespace || ch == "=" { i = text.index(after: i); continue }
+            break
+        }
+        guard i < text.endIndex, text[i] == "{" || text[i] == "[" else { return nil }
+        let start = i
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while i < text.endIndex {
+            let ch = text[i]
+            if escaped {
+                escaped = false
+                i = text.index(after: i)
+                continue
+            }
+            if ch == "\\" && inString {
+                escaped = true
+                i = text.index(after: i)
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                i = text.index(after: i)
+                continue
+            }
+            if !inString {
+                if ch == "{" || ch == "[" {
+                    depth += 1
+                } else if ch == "}" || ch == "]" {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(text[start...i])
+                    }
+                }
+            }
+            i = text.index(after: i)
+        }
+        return nil
+    }
 
     func regexMatches(_ pattern: String, in text: String) -> [String] {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
         let range = NSRange(text.startIndex..., in: text)
         let matches = regex.matches(in: text, range: range)
         return matches.compactMap { match in
-            guard match.numberOfRanges > 1 else { return nil }
-            let r = match.range(at: 1)
+            let index = match.numberOfRanges > 1 ? 1 : 0
+            let r = match.range(at: index)
             guard let swiftRange = Range(r, in: text) else { return nil }
             return String(text[swiftRange])
         }
