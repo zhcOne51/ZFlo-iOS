@@ -102,7 +102,7 @@ struct PlayerView: View {
             // 防止息屏
             UIApplication.shared.isIdleTimerDisabled = true
         }
-        .onChange(of: presentation.engine.isPlaying) { playing in
+        .onChange(of: presentation.engine.isPlaying) { _, playing in
             if playing {
                 scheduleHide()
             } else {
@@ -273,8 +273,8 @@ struct PlayerView: View {
             .exclusively(before: SpatialTapGesture(count: 1))
             .onEnded { value in
                 switch value {
-                case .first(let doubleTap):
-                    doubleTap(at: doubleTap.location)
+                case .first(let tap):
+                    handleDoubleTap(at: tap.location)
                 case .second:
                     toggleControls()
                 }
@@ -337,7 +337,7 @@ struct PlayerView: View {
         dismiss()
     }
 
-    private func doubleTap(at location: CGPoint) {
+    private func handleDoubleTap(at location: CGPoint) {
         let width = max(1, UIScreen.main.bounds.width)
         controlsVisible = true
         if location.x < width * 0.33 {
