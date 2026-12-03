@@ -3,15 +3,11 @@ import UIKit
 
 struct RootView: View {
     @EnvironmentObject var appState: AppState
-    @State private var tab: Tab = .library
-
-    init() {
-        // iOS 26：系统 TabBar / NavigationBar 自动应用 Liquid Glass，无需自定义
-    }
+    @State private var showFullPlayer = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            TabView(selection: $tab) {
+            TabView(selection: $appState.currentTab) {
                 LibraryView()
                     .tabItem { Label("媒体库", systemImage: "play.rectangle.on.rectangle") }
                     .tag(Tab.library)
@@ -30,45 +26,86 @@ struct RootView: View {
             }
             .tint(Color.accent)
 
-            // 底部 mini 播放条（正在播放时）
-            if let player = appState.player, player.isMiniVisible {
-                MiniPlayerBar(player: player)
+            // 底部 mini 播放条（全屏播放器收起后继续播放）
+            if let player = appState.player {
+                MiniPlayerHost(player: player, showFullPlayer: $showFullPlayer)
                     .padding(.bottom, 49)
                     .transition(.move(edge: .bottom))
             }
         }
-        .fullScreenCover(item: $appState.player, content: { player in
-            PlayerView(presentation: player)
-        })
+        .fullScreenCover(isPresented: $showFullPlayer) {
+            if let player = appState.player {
+                PlayerView(presentation: player, onClose: { appState.player = nil })
+            }
+        }
+        .onChange(of: appState.player?.id) { _ in
+            if appState.player != nil {
+                showFullPlayer = true
+            }
+        }
         .preferredColorScheme(.dark)
-        .onChange(of: appState.currentTab) { newTab in
-            tab = newTab
+    }
+}
+
+struct MiniPlayerHost: View {
+    @ObservedObject var player: PlayerPresentation
+    @EnvironmentObject var appState: AppState
+    @Binding var showFullPlayer: Bool
+
+    var body: some View {
+        if player.isMiniVisible {
+            MiniPlayerBar(
+                player: player,
+                onOpen: { showFullPlayer = true },
+                onClose: {
+                    player.close()
+                    appState.player = nil
+                }
+            )
         }
     }
 }
 
 struct MiniPlayerBar: View {
     @ObservedObject var player: PlayerPresentation
+    var onOpen: () -> Void = {}
+    var onClose: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 4)
-                .fill(Color.accent.opacity(0.35))
-                .frame(width: 34, height: 46)
-                .overlay(Image(systemName: "play.fill").font(.caption))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(player.title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                ProgressView(value: player.progress)
-                    .tint(Color.accent)
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color.accent.opacity(0.35))
+                        .frame(width: 34, height: 46)
+                        .overlay(Image(systemName: "play.fill").font(.caption))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(player.title)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .foregroundColor(.textPrimary)
+                        ProgressView(value: player.progress)
+                            .tint(Color.accent)
+                    }
+                }
             }
+            .buttonStyle(.plain)
+
             Button {
                 player.toggle()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.title3)
             }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.textSecondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

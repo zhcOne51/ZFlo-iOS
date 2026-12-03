@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 #if canImport(MobileVLCKit)
 import MobileVLCKit
 #elseif canImport(VLCKit)
@@ -23,10 +24,14 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private(set) var mediaPlayer = VLCMediaPlayer()
     private var timeObserver: Timer?
+    private var bufferWatchdog: Timer?
     private var isSeeking = false
     private var pendingStart: Double = 0
+    private var hasStartedPlaying = false
 
-    // 进度保存回调（由 PlayerView 注入）
+    /// 播放结束回调（由 PlayerPresentation 注入，用于自动连播）
+    var onEnded: (() -> Void)?
+    /// 进度保存回调（由 PlayerPresentation 注入）
     var onProgress: ((Double, Double) -> Void)?
 
     override init() {
@@ -42,30 +47,75 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 播放
+
     /// 播放本地文件或网络 URL；fromStart=true 从头播
-    func play(url: URL, fromStart: Bool, resume: Double = 0, referer: String? = nil) {
+    func play(url: URL,
+              fromStart: Bool,
+              resume: Double = 0,
+              referer: String? = nil,
+              userAgent: String? = nil) {
+        mediaPlayer.stop()
+        invalidateWatchdog()
+
         errorMessage = nil
         isPlaying = false
+        isBuffering = true
+        currentTime = 0
+        duration = 0
+        lastSaved = 0
+        isSeeking = false
+        hasStartedPlaying = false
+
         let media = VLCMedia(url: url)
-        // 硬解优先 + 网络缓冲参数（VLCKit API：addOption 单条）
-        media.addOption("avcodec-hw=videotoolbox")
-        media.addOption("network-caching=1000")
-        media.addOption("rtsp-timeout=10000")
-        // 防盗链 Referer（源视频 m3u8/直链）
+        // VLCKit 的媒体选项必须带前导冒号，否则会被当成 MRL 附加项而不是 libvlc 选项
+        media.addOption(":avcodec-hw=videotoolbox")
+        media.addOption(":network-caching=1500")
+        media.addOption(":live-caching=1500")
+        media.addOption(":rtsp-timeout=10000")
+        media.addOption(":http-reconnect=true")
         if let referer, !referer.isEmpty {
-            media.addOption("http-referrer=\(referer)")
+            media.addOption(":http-referrer=\(referer)")
         }
+        // 很多采集站/CDN 会拒绝 VLC 默认 UA，统一伪装浏览器
+        let ua = (userAgent?.isEmpty == false ? userAgent! : HTTPClient.desktopUserAgent)
+        media.addOption(":http-user-agent=\(ua)")
+
         mediaPlayer.media = media
-        pendingStart = fromStart ? 0 : resume
+        pendingStart = fromStart ? 0 : max(0, resume)
         mediaPlayer.play()
+
+        // 打开/缓冲超时保护：VLCKit 对 403/网络不可达有时不会进入 error 状态
+        bufferWatchdog = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            guard let self, self.isBuffering, !self.hasStartedPlaying else { return }
+            self.errorMessage = "打开超时（20 秒）：地址不可达、防盗链或格式不支持"
+            self.isBuffering = false
+            self.mediaPlayer.stop()
+        }
     }
 
-    func play(urlString: String, fromStart: Bool, resume: Double = 0, referer: String? = nil) {
-        guard let url = URL(string: urlString) else {
-            errorMessage = "无效的播放地址"
-            return
+    func play(urlString: String,
+              fromStart: Bool,
+              resume: Double = 0,
+              referer: String? = nil,
+              userAgent: String? = nil) {
+        let raw = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url: URL
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") ||
+            raw.hasPrefix("rtmp://") || raw.hasPrefix("rtsp://") ||
+            raw.hasPrefix("rtp://") || raw.hasPrefix("udp://") ||
+            raw.hasPrefix("file://") {
+            guard let parsed = URL(string: raw) else {
+                errorMessage = "无效的播放地址"
+                return
+            }
+            url = parsed
+        } else {
+            // 本地路径必须用 fileURLWithPath；URL(string:) 会把 /var/... 当成相对 URL，
+            // VLCMedia 会按网络地址处理，导致本地视频全部播放失败。
+            url = URL(fileURLWithPath: raw)
         }
-        play(url: url, fromStart: fromStart, resume: resume, referer: referer)
+        play(url: url, fromStart: fromStart, resume: resume, referer: referer, userAgent: userAgent)
     }
 
     func togglePlayPause() {
@@ -77,9 +127,15 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func seek(to seconds: Double) {
         isSeeking = true
-        let pos = Float(seconds / max(duration, 1))
-        mediaPlayer.position = min(1, max(0, pos))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+        let target = max(0, seconds)
+        if duration > 1 {
+            let pos = Float(target / duration)
+            mediaPlayer.position = min(1, max(0, pos))
+        } else {
+            mediaPlayer.time = VLCTime(int: Int32(target * 1000))
+        }
+        currentTime = target
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.isSeeking = false
         }
     }
@@ -105,7 +161,7 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func snapshot() -> UIImage? {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("zflo-snap-(UUID().uuidString).jpg")
+            .appendingPathComponent("zflo-snap-\(UUID().uuidString).jpg")
         mediaPlayer.saveVideoSnapshot(at: tmp.path, withWidth: 0, andHeight: 0)
         let img = UIImage(contentsOfFile: tmp.path)
         try? FileManager.default.removeItem(at: tmp)
@@ -114,24 +170,47 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func stop() {
         saveProgress()
+        invalidateWatchdog()
         mediaPlayer.stop()
         isPlaying = false
+        isBuffering = false
     }
 
     func detach() {
         timeObserver?.invalidate()
         timeObserver = nil
+        invalidateWatchdog()
         mediaPlayer.stop()
     }
 
-    /// 定时上报进度（对齐 player.js 的 saveProgress 时机：每 5s + 退出/切集）
+    private func invalidateWatchdog() {
+        bufferWatchdog?.invalidate()
+        bufferWatchdog = nil
+    }
+
+    // MARK: - 定时刷新
+
     private var lastSaved = 0.0
     private func tick() {
+        guard mediaPlayer.media != nil else { return }
         currentTime = Double(mediaPlayer.time.intValue) / 1000.0
-        duration = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
-        if mediaPlayer.isPlaying { isPlaying = true }
+        let length = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
+        if length > 0 { duration = length }
+
+        if mediaPlayer.isPlaying {
+            isPlaying = true
+            isBuffering = false
+            hasStartedPlaying = true
+            // 断点续播：等媒体长度可用后按时间 seek 一次
+            if pendingStart > 1 {
+                let target = pendingStart
+                pendingStart = 0
+                seek(to: target)
+            }
+        }
+
         // 每 5 秒保存一次
-        if currentTime - lastSaved > 5 {
+        if !isSeeking, currentTime - lastSaved > 5 {
             lastSaved = currentTime
             saveProgress()
         }
@@ -145,8 +224,6 @@ final class PlayerEngine: NSObject, ObservableObject {
     // MARK: - 轨道枚举（started 后可用）
 
     func refreshTracks() {
-        // VLCKit：audioTrackIndexes / videoSubTitlesIndexes 是 NSArray<NSNumber*>，
-        // audioTrackNames / videoSubTitlesNames 是 NSArray<NSString*>
         let audioIndexes = (mediaPlayer.audioTrackIndexes as? [NSNumber]) ?? []
         let audioNames = (mediaPlayer.audioTrackNames as? [String]) ?? []
         audioTracks = zip(audioIndexes, audioNames).map { (Int($0.intValue), $1) }
@@ -163,23 +240,33 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
         let state = mediaPlayer.state
         switch state {
         case .buffering, .opening:
-            isBuffering = true
+            if !hasStartedPlaying { isBuffering = true }
         case .playing:
             isBuffering = false
             isPlaying = true
+            hasStartedPlaying = true
+            invalidateWatchdog()
             refreshTracks()
-            // 恢复断点
-            if pendingStart > 0, currentTime < 1 {
-                seek(to: pendingStart)
+            if pendingStart > 1 {
+                let target = pendingStart
+                pendingStart = 0
+                seek(to: target)
             }
-            pendingStart = 0
         case .paused:
             isPlaying = false
-        case .stopped, .ended:
+        case .stopped:
             isPlaying = false
-        case .error:
-            errorMessage = "播放失败（可能格式不支持或网络不可达）"
             isBuffering = false
+        case .ended:
+            isPlaying = false
+            isBuffering = false
+            saveProgress()
+            onEnded?()
+        case .error:
+            errorMessage = "播放失败（格式不支持、防盗链或网络不可达）"
+            isBuffering = false
+            isPlaying = false
+            invalidateWatchdog()
         default:
             break
         }

@@ -1,10 +1,149 @@
 import Foundation
 
 /// 源内容解析：对齐 src/main/services/source/SourceFetcher.ts
-/// 支持 m3u / txt / json（苹果 CMS 采集）/ xml（仅校验）
+/// 支持 m3u / txt / json（苹果 CMS 采集）/ 订阅清单（TVBox sites/lives）
 enum SourceParser {
 
-    // MARK: - 协议识别（对齐 detectProtocol）
+    // MARK: - 文本与 JSON 基础
+
+    /// 去掉 BOM / 首尾空白；采集站与订阅文件经常带 UTF-8 BOM
+    static func normalizeText(_ text: String) -> String {
+        var t = text
+        if t.hasPrefix("\u{FEFF}") { t.removeFirst() }
+        t = t.replacingOccurrences(of: "\u{FEFF}", with: "")
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 网络响应解码：UTF-8 → GB18030 → Big5 → Latin1
+    static func decodeText(_ data: Data) -> String {
+        if let s = String(data: data, encoding: .utf8) { return normalizeText(s) }
+        // kCFStringEncodingGB_18030_2000 转 NSStringEncoding 后的稳定值
+        let gb18030 = String.Encoding(rawValue: 0x80000632)
+        if let s = String(data: data, encoding: gb18030) { return normalizeText(s) }
+        let big5 = String.Encoding(rawValue: 0x80000A03)
+        if let s = String(data: data, encoding: big5) { return normalizeText(s) }
+        return normalizeText(String(data: data, encoding: .isoLatin1) ?? "")
+    }
+
+    /// 宽容 JSON 解析：去 BOM、剥离 JSONP 外壳、去尾随逗号
+    static func jsonObject(from text: String) -> Any? {
+        let t = normalizeText(text)
+        guard !t.isEmpty else { return nil }
+
+        // JSONP: callback({...}); / jsonp123([...]);
+        if let first = t.firstIndex(where: { $0 == "{" || $0 == "[" }),
+           let last = t.lastIndex(where: { $0 == "}" || $0 == "]" }),
+           first <= last {
+            let candidate = String(t[first...last])
+            if let obj = parseJSON(candidate) { return obj }
+        }
+        return parseJSON(t)
+    }
+
+    private static func parseJSON(_ text: String) -> Any? {
+        let withoutComments = stripJSONComments(text)
+        guard let data = withoutComments.data(using: .utf8) else { return nil }
+        if let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            return obj
+        }
+        // 常见采集站尾随逗号：{"a":1,}
+        let cleaned = withoutComments.replacingOccurrences(of: #",\s*([}\]])"#, with: "$1", options: .regularExpression)
+        guard let cleanedData = cleaned.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: cleanedData, options: [.fragmentsAllowed])
+    }
+
+    /// 去掉 JSON 里的 // 与 /* */ 注释；字符串内的 //（如 https://）不会被误删
+    private static func stripJSONComments(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var i = text.startIndex
+        var inString = false
+        var escaped = false
+        while i < text.endIndex {
+            let ch = text[i]
+            if escaped {
+                out.append(ch)
+                escaped = false
+                i = text.index(after: i)
+                continue
+            }
+            if ch == "\\" && inString {
+                out.append(ch)
+                escaped = true
+                i = text.index(after: i)
+                continue
+            }
+            if ch == "\"" {
+                inString.toggle()
+                out.append(ch)
+                i = text.index(after: i)
+                continue
+            }
+            if !inString, ch == "/" {
+                let next = text.index(after: i)
+                if next < text.endIndex {
+                    let n = text[next]
+                    if n == "/" {
+                        var j = next
+                        while j < text.endIndex, text[j] != "\n" { j = text.index(after: j) }
+                        i = j
+                        continue
+                    }
+                    if n == "*" {
+                        var j = text.index(after: next)
+                        while j < text.endIndex {
+                            if text[j] == "*" {
+                                let k = text.index(after: j)
+                                if k < text.endIndex, text[k] == "/" {
+                                    j = text.index(after: k)
+                                    break
+                                }
+                            }
+                            j = text.index(after: j)
+                        }
+                        i = j
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+            i = text.index(after: i)
+        }
+        return out
+    }
+
+    private static func asString(_ value: Any?) -> String? {
+        if let s = value as? String { return s }
+        if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func asInt(_ value: Any?) -> Int? {
+        if let n = value as? NSNumber { return n.intValue }
+        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    private static func asBool(_ value: Any?) -> Bool? {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        if let s = value as? String {
+            switch s.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "1", "true", "yes", "on", "active", "enabled", "enable", "ok": return true
+            case "0", "false", "no", "off", "disabled", "disable", "inactive": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    // MARK: - 协议识别（对齐 detectProtocol / sniffSubscriptionFormat）
 
     static func detectProtocol(url: String, explicit: String?) -> String {
         if let explicit, !explicit.isEmpty { return explicit }
@@ -13,6 +152,28 @@ enum SourceParser {
         if path.hasSuffix(".txt") { return "txt" }
         if path.hasSuffix(".xml") { return "xml" }
         return "json"
+    }
+
+    /// 按正文嗅探格式，不只看 URL 后缀（订阅地址经常没有扩展名）
+    static func sniffProtocol(text: String, urlHint: String? = nil) -> String {
+        let t = normalizeText(text)
+        guard !t.isEmpty else { return detectProtocol(url: urlHint ?? "", explicit: nil) }
+        let head = String(t.prefix(4096))
+        if head.hasPrefix("#EXTM3U") || head.contains("#EXTINF") { return "m3u" }
+        if head.hasPrefix("{") || head.hasPrefix("[") {
+            if jsonObject(from: t) != nil { return "json" }
+        }
+        if head.hasPrefix("<?xml") || head.hasPrefix("<rss") || head.hasPrefix("<tv") || head.hasPrefix("<epg") {
+            return "xml"
+        }
+        if head.range(of: #"(?m)^\s*\S.*,\s*https?://"#, options: .regularExpression) != nil ||
+            head.range(of: #"(?m)^https?://"#, options: .regularExpression) != nil {
+            return "txt"
+        }
+        if let urlHint {
+            return detectProtocol(url: urlHint, explicit: nil)
+        }
+        return "txt"
     }
 
     /// 是否为苹果 CMS 风格采集接口地址（可翻页）
@@ -25,11 +186,16 @@ enum SourceParser {
             url.contains("/api/vod")
     }
 
-    // MARK: - M3U 解析（对齐 parseM3uList）
+    // MARK: - 地址工具
+
+    static func isHTTP(_ url: String) -> Bool {
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
 
     /// 直播协议白名单
     static func isChannelUrl(_ url: String) -> Bool {
-        let lower = url.lowercased()
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lower.hasPrefix("http://") || lower.hasPrefix("https://") ||
             lower.hasPrefix("rtmp://") || lower.hasPrefix("rtmps://") ||
             lower.hasPrefix("rtp://") || lower.hasPrefix("rtsp://") ||
@@ -37,23 +203,58 @@ enum SourceParser {
     }
 
     static func normalizeUrl(base: String, maybeRelative: String) -> String {
-        if maybeRelative.isEmpty { return "" }
-        if isChannelUrl(maybeRelative) { return maybeRelative }
-        if maybeRelative.hasPrefix("//") { return "https:" + maybeRelative }
-        if let url = URL(string: maybeRelative, relativeTo: URL(string: base)),
+        let raw = normalizeEmbeddedURL(maybeRelative)
+        if raw.isEmpty { return "" }
+        if isChannelUrl(raw) { return raw }
+        if raw.hasPrefix("//") { return "https:" + raw }
+        if let url = URL(string: raw, relativeTo: URL(string: base)),
            url.absoluteString.hasPrefix("http") {
             return url.absoluteString
         }
-        return maybeRelative
+        return raw
     }
 
+    /// 网页/JSON 里常见的转义地址还原：`https:\/\/a.com`、`/`
+    static func normalizeEmbeddedURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: "\\/", with: "/")
+        s = s.replacingOccurrences(of: "\\u002F", with: "/")
+        s = s.replacingOccurrences(of: "\\u002f", with: "/")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        s = s.replacingOccurrences(of: "&#38;", with: "&")
+        s = s.replacingOccurrences(of: "&quot;", with: "\"")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func hostname(_ url: String) -> String {
+        URL(string: url)?.host ?? url
+    }
+
+    // MARK: - M3U 解析（对齐 parseM3uList）
+
     static func parseM3uList(text: String, source: SourceItem) -> [VideoFile] {
-        let lines = text.components(separatedBy: CharacterSet.newlines)
+        let body = normalizeText(text)
+        guard !body.isEmpty else { return [] }
+
+        // 单条 m3u8 流（不是频道清单）：直接作为一条直播/点播地址。
+        // HLS 媒体清单本身也带 #EXTINF（每个分片一行），不能按频道拆分。
+        let isMediaPlaylist = body.contains("#EXT-X-TARGETDURATION") ||
+            body.contains("#EXT-X-STREAM-INF") ||
+            body.contains("#EXT-X-MEDIA-SEQUENCE")
+        if isMediaPlaylist {
+            return [buildEntry(source,
+                               name: source.name.isEmpty ? "直播流" : source.name,
+                               url: source.url,
+                               group: source.group)]
+        }
+
+        let lines = body.components(separatedBy: CharacterSet.newlines)
         var out: [VideoFile] = []
         var pendingName: String?
         var pendingLogo: String?
         var pendingGroup: String?
         var pendingHeaders: [String: String]?
+        var currentGroup: String?
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,10 +272,17 @@ enum SourceParser {
                 continue
             }
 
+            if line.hasPrefix("#EXTGRP") {
+                currentGroup = line.split(separator: ":", maxSplits: 1).dropFirst().first.map {
+                    String($0).trimmingCharacters(in: .whitespaces)
+                }
+                continue
+            }
+
             if line.hasPrefix("#EXTVLCOPT") {
                 if let range = line.range(of: "#EXTVLCOPT:(http-referrer|http-user-agent)=(.+)", options: .regularExpression) {
                     let matched = String(line[range])
-                    let isReferer = matched.contains("http-referrer")
+                    let isReferer = matched.lowercased().contains("http-referrer")
                     let value = matched.split(separator: "=").dropFirst().joined(separator: "=").trimmingCharacters(in: .whitespaces)
                     if pendingHeaders == nil { pendingHeaders = [:] }
                     pendingHeaders?[isReferer ? "Referer" : "User-Agent"] = value
@@ -85,11 +293,23 @@ enum SourceParser {
             if line.hasPrefix("#") { continue }
 
             let url = normalizeUrl(base: source.url, maybeRelative: line)
-            guard isChannelUrl(url) else { continue }
-            out.append(buildEntry(source, name: pendingName ?? "未命名频道", url: url,
-                                  group: pendingGroup ?? source.group,
-                                  thumbnail: pendingLogo, headers: pendingHeaders))
+            guard isChannelUrl(url) else {
+                pendingName = nil
+                pendingLogo = nil
+                pendingGroup = nil
+                pendingHeaders = nil
+                continue
+            }
+            out.append(buildEntry(source,
+                                  name: pendingName ?? "未命名频道",
+                                  url: url,
+                                  group: pendingGroup ?? currentGroup ?? source.group,
+                                  thumbnail: pendingLogo,
+                                  headers: pendingHeaders))
             pendingName = nil
+            pendingLogo = nil
+            pendingGroup = nil
+            pendingHeaders = nil
         }
         return out
     }
@@ -105,32 +325,34 @@ enum SourceParser {
     // MARK: - TXT 解析（对齐 parseTxtList，TVBox #genre# 支持）
 
     static func parseTxtList(text: String, source: SourceItem) -> [VideoFile] {
+        let body = normalizeText(text)
         var out: [VideoFile] = []
         var currentGroup = ""
-        for rawLine in text.components(separatedBy: CharacterSet.newlines) {
+        for rawLine in body.components(separatedBy: CharacterSet.newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             // TVBox 组头：`分组名,#genre#`
-            if line.range(of: #"^(.+?)\s*,\s*#genre#\s*$"#, options: .regularExpression) != nil {
+            if line.range(of: #"^(.+?)\s*,\s*#genre#\s*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
                 currentGroup = line.components(separatedBy: ",")[0].trimmingCharacters(in: .whitespaces)
                 continue
             }
             if line.hasPrefix("#") { continue }
             // 从行内切出地址
-            guard let urlMatch = line.range(of: #"((?:https?|rtmp|rtmps|rtp|rtsp|udp):\/\/\S+)"#, options: .regularExpression) else { continue }
-            var url = String(line[urlMatch])
+            guard let urlMatch = line.range(of: #"((?:https?|rtmp|rtmps|rtp|rtsp|udp):\/\/\S+)"#, options: [.regularExpression, .caseInsensitive]) else { continue }
+            var url = normalizeEmbeddedURL(String(line[urlMatch]))
             url = url.replacingOccurrences(of: #"[),;|"'<>]+$"#, with: "", options: .regularExpression)
             guard isChannelUrl(url) else { continue }
             let namePart = String(line[..<urlMatch.lowerBound])
                 .replacingOccurrences(of: #"[,|\t]\s*$"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespaces)
-            let parts = namePart.components(separatedBy: CharacterSet(charactersIn: ",|\t")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let parts = namePart.components(separatedBy: CharacterSet(charactersIn: ",|\t"))
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
             if parts.isEmpty { continue }
             let name = parts[parts.count - 1]
             let group = (parts.count >= 2 ? parts[0] : "")
-            let finalGroup = group.isEmpty ? currentGroup : group
-            let resolvedGroup = finalGroup.isEmpty ? source.group : finalGroup
-            out.append(buildEntry(source, name: name, url: url, group: resolvedGroup))
+            let finalGroup = group.isEmpty ? (currentGroup.isEmpty ? source.group : currentGroup) : group
+            out.append(buildEntry(source, name: name, url: url, group: finalGroup))
         }
         return out
     }
@@ -140,19 +362,46 @@ enum SourceParser {
     static func extractVodList(_ json: Any?) -> [[String: Any]] {
         guard let json else { return [] }
         if let arr = json as? [[String: Any]] { return arr }
+        // 顶层数组里混有裸 URL 字符串：按直接播放地址处理
+        if let arr = json as? [Any] {
+            let mapped = arr.compactMap { item -> [String: Any]? in
+                if let s = item as? String { return ["url": s] }
+                if let d = item as? [String: Any] { return d }
+                return nil
+            }
+            if !mapped.isEmpty { return mapped }
+        }
         if let dict = json as? [String: Any] {
-            for key in ["list", "data", "result", "items", "videos"] {
+            for key in ["list", "data", "result", "items", "videos", "rows"] {
                 if let arr = dict[key] as? [[String: Any]] { return arr }
             }
-            if let data = dict["data"] as? [String: Any], let arr = data["list"] as? [[String: Any]] { return arr }
-            if let result = dict["result"] as? [String: Any], let arr = result["list"] as? [[String: Any]] { return arr }
+            if let data = dict["data"] as? [String: Any] {
+                for key in ["list", "items", "videos", "rows"] {
+                    if let arr = data[key] as? [[String: Any]] { return arr }
+                }
+            }
+            if let result = dict["result"] as? [String: Any] {
+                for key in ["list", "items", "videos"] {
+                    if let arr = result[key] as? [[String: Any]] { return arr }
+                }
+            }
+            // 单个媒体条目（不是列表包裹）
+            let keys = Set(dict.keys.map { $0.lowercased() })
+            if !keys.isDisjoint(with: ["vod_name", "vod_play_url", "play_url", "vod_id"]) {
+                return [dict]
+            }
+            // { "名称": "http://..." } 映射
+            let mapped = dict.compactMap { key, value -> [String: Any]? in
+                guard let s = value as? String, isHTTP(s) else { return nil }
+                return ["name": key, "url": s]
+            }
+            if !mapped.isEmpty { return mapped }
         }
         return []
     }
 
     static func parseVodJson(_ text: String, source: SourceItem) -> [VideoFile] {
-        guard let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        guard let json = jsonObject(from: text) else { return [] }
         return parseVodJsonObject(json, source: source)
     }
 
@@ -161,24 +410,46 @@ enum SourceParser {
         var out: [VideoFile] = []
 
         for item in list {
-            let baseName = stringField(item, ["vod_name", "name", "title"], fallback: "未命名").trimmingCharacters(in: .whitespaces)
-            let group = stringField(item, ["type_name", "group"], fallback: source.group).trimmingCharacters(in: .whitespaces)
+            let baseName = stringField(item, ["vod_name", "name", "title"], fallback: "未命名")
+                .trimmingCharacters(in: .whitespaces)
+            let group = stringField(item, ["type_name", "group"], fallback: source.group)
+                .trimmingCharacters(in: .whitespaces)
             let thumb = stringField(item, ["vod_pic", "pic", "cover", "thumbnail"], fallback: "")
-            let playUrlRaw = stringField(item, ["vod_play_url", "play_url", "url", "vod_url", "playUrl"], fallback: "")
-            let remarks = stringField(item, ["vod_remarks", "remarks", "note"], fallback: "").trimmingCharacters(in: .whitespaces)
-            let description = cleanDescription(stringField(item, ["vod_content", "vod_blurb", "vod_des", "vod_intro", "description", "desc", "intro", "content", "blurb"], fallback: ""))
+            let remarks = stringField(item, ["vod_remarks", "remarks", "note"], fallback: "")
+                .trimmingCharacters(in: .whitespaces)
+            let description = cleanDescription(stringField(item,
+                                                           ["vod_content", "vod_blurb", "vod_des", "vod_intro",
+                                                            "description", "desc", "intro", "content", "blurb"],
+                                                           fallback: ""))
+            let playValue: Any? = item["vod_play_url"] ?? item["play_url"] ?? item["url"] ??
+                item["vod_url"] ?? item["playUrl"]
 
-            let plays = parsePlayUrlField(playUrlRaw)
+            var plays: [(name: String, url: String)] = []
+            if let s = playValue as? String {
+                plays = parsePlayUrlField(s)
+            } else if let arr = playValue as? [Any] {
+                plays = parsePlayArray(arr)
+            }
+
             if plays.isEmpty {
-                // 直接播放地址（含数组）
+                // 直接播放地址（字符串或数组）
                 var directCandidates: [String] = []
-                if let arr = item["vod_play_url"] as? [Any] ?? item["play_url"] as? [Any] ?? item["url"] as? [Any] {
-                    directCandidates = arr.map { String(describing: $0) }
-                } else {
-                    directCandidates = [playUrlRaw.trimmingCharacters(in: .whitespaces)]
+                if let arr = playValue as? [Any] {
+                    directCandidates = arr.compactMap { value in
+                        if let s = value as? String { return s }
+                        if let d = value as? [String: Any] {
+                            return (d["url"] as? String) ?? (d["file"] as? String) ?? (d["src"] as? String)
+                        }
+                        return nil
+                    }
+                } else if let s = playValue as? String {
+                    directCandidates = [s]
                 }
-                if let direct = directCandidates.first(where: { $0.lowercased().hasPrefix("http://") || $0.lowercased().hasPrefix("https://") }) {
-                    out.append(buildEntry(source, name: baseName, url: direct, group: group, thumbnail: thumb, remarks: remarks, overview: description))
+                if let direct = directCandidates
+                    .map({ normalizeEmbeddedURL($0).trimmingCharacters(in: .whitespaces) })
+                    .first(where: { isChannelUrl($0) && !isSourceEndpoint($0) }) {
+                    out.append(buildEntry(source, name: baseName, url: direct, group: group,
+                                          thumbnail: thumb, remarks: remarks, overview: description))
                 }
                 continue
             }
@@ -220,62 +491,66 @@ enum SourceParser {
         return String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
     }
 
+    private static func parsePlayArray(_ arr: [Any]) -> [(name: String, url: String)] {
+        var result: [(name: String, url: String)] = []
+        for (i, item) in arr.enumerated() {
+            let name: String
+            let url: String
+            if let s = item as? String {
+                name = "播放\(i + 1)"
+                url = normalizeEmbeddedURL(s)
+            } else if let d = item as? [String: Any] {
+                name = (d["name"] as? String) ?? (d["title"] as? String) ?? "播放\(i + 1)"
+                url = normalizeEmbeddedURL((d["url"] as? String) ?? (d["file"] as? String) ?? (d["src"] as? String) ?? "")
+            } else {
+                continue
+            }
+            if isChannelUrl(url), !isSourceEndpoint(url) {
+                result.append((name, url))
+            }
+        }
+        return result
+    }
+
     /// 解析 vod_play_url：`集名$地址#集名$地址`、`$$$` 多线路、JSON 数组、裸地址
-    /// 优先选含 m3u8 直链的线路（避开网页中转页）
+    /// 优先选含 m3u8/mpd 直链的线路（避开网页中转页）
     static func parsePlayUrlField(_ field: String) -> [(name: String, url: String)] {
-        let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = normalizeEmbeddedURL(field)
         guard !trimmed.isEmpty else { return [] }
 
         // JSON 数组形式
-        if trimmed.hasPrefix("[") {
-            if let data = trimmed.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                var result: [(name: String, url: String)] = []
-                for (i, item) in arr.enumerated() {
-                    let name: String
-                    let url: String
-                    if let s = item as? String {
-                        name = "播放\(i + 1)"
-                        url = s.trimmingCharacters(in: .whitespaces)
-                    } else if let d = item as? [String: Any] {
-                        name = (d["name"] as? String) ?? "播放\(i + 1)"
-                        url = ((d["url"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-                    } else { continue }
-                    if url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://") {
-                        result.append((name, url))
-                    }
-                }
-                return result
-            }
+        if trimmed.hasPrefix("["), let json = jsonObject(from: trimmed), let arr = json as? [Any] {
+            let result = parsePlayArray(arr)
+            if !result.isEmpty { return result }
         }
 
-        // `$$$` 多线路 → `#` 集数 → `$` 名称地址（显式循环避免泛型推断问题）
+        // `$$$` 多线路 → `#` 集数 → `$` 名称地址
         var groups: [[(name: String, url: String)]] = []
         for group in trimmed.components(separatedBy: "$$$") {
             var segs: [(name: String, url: String)] = []
             for seg in group.components(separatedBy: "#") {
-                let parts = seg.split(separator: "$", maxSplits: 1, omittingEmptySubsequences: true)
                 let name: String
                 let url: String
-                if parts.count == 2 {
-                    name = String(parts[0]).trimmingCharacters(in: .whitespaces)
-                    url = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                if let dollar = seg.firstIndex(of: "$") {
+                    name = String(seg[..<dollar]).trimmingCharacters(in: .whitespaces)
+                    url = normalizeEmbeddedURL(String(seg[seg.index(after: dollar)...]))
                 } else {
                     name = "播放"
-                    url = seg.trimmingCharacters(in: .whitespaces)
+                    url = normalizeEmbeddedURL(seg)
                 }
-                let lower = url.lowercased()
-                guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { continue }
+                guard isChannelUrl(url), !isSourceEndpoint(url) else { continue }
                 segs.append((name.isEmpty ? "播放" : name, url))
             }
             if !segs.isEmpty { groups.append(segs) }
         }
         guard !groups.isEmpty else { return [] }
 
-        // 优先含 m3u8 的线路
+        // 优先含 m3u8/mpd 的线路
         for group in groups {
             if group.contains(where: { play in
-                play.url.lowercased().contains(".m3u8") || play.url.lowercased().contains("m3u8?")
+                let lower = play.url.lowercased()
+                return lower.contains(".m3u8") || lower.contains("m3u8?") ||
+                    lower.contains(".mpd") || lower.contains("mpd?")
             }) {
                 return group
             }
@@ -285,15 +560,491 @@ enum SourceParser {
 
     /// 按协议分发解析
     static func parseSourceContent(text: String, source: SourceItem, protocolType: String) -> [VideoFile] {
-        switch protocolType {
-        case "m3u": return parseM3uList(text: text, source: source)
-        case "txt": return parseTxtList(text: text, source: source)
+        let body = normalizeText(text)
+        guard !body.isEmpty else { return [] }
+        // 频道列表源拿到 HTML 防护页时不能把页面里的脚本/链接当成频道
+        let lower = body.lowercased()
+        if (protocolType == "m3u" || protocolType == "txt"),
+           lower.contains("<html") || lower.contains("<!doctype") {
+            return []
+        }
+        let sniffed = sniffProtocol(text: body, urlHint: source.url)
+        // 显式协议与正文明显不符时以正文为准（常见：源地址无后缀但返回 m3u）
+        let effective = (protocolType == "json" && sniffed == "m3u") ||
+            (protocolType == "m3u" && sniffed == "json") ? sniffed : protocolType
+
+        switch effective {
+        case "m3u": return parseM3uList(text: body, source: source)
+        case "txt": return parseTxtList(text: body, source: source)
         case "xml": return [] // XML(EPG) 暂不产出可播放条目
-        default: return parseVodJson(text, source: source)
+        default: return parseVodJson(body, source: source)
         }
     }
 
-    /// 归一化为 VideoFile（对齐 buildEntry）
+    // MARK: - 订阅清单解析（对齐 parseSubscriptionToVodSources / TVBox）
+
+    struct SourceCandidate: Equatable {
+        var name: String
+        var url: String
+        var type: String            // vod / live
+        var protocolType: String?   // json / m3u / txt
+        var group: String
+        var headers: [String: String] = [:]
+        var enabled: Bool = true
+        var remark: String? = nil
+    }
+
+    /// 解析订阅正文为「源清单」。支持：
+    /// - TVBox `{sites:[{api,name,type}], lives:[{url,name}]}`
+    /// - JSON 数组 / {list|data|sources|sites|apis|items} / {名称:地址}
+    /// - M3U：EXTINF 名称 + 下一行接口地址
+    /// - TXT：`分组,名称,地址` / `名称,地址` / 裸地址
+    /// - 正文本身是采集接口媒体库时，把订阅自身当作一个点播源
+    static func parseSubscriptionSources(text: String, source: SourceItem) -> [SourceCandidate] {
+        let body = normalizeText(text)
+        let fallbackGroup = source.group.isEmpty ? "订阅导入" : source.group
+        guard !body.isEmpty else { return [] }
+
+        if let json = jsonObject(from: body) {
+            if let dict = json as? [String: Any],
+               dict["sites"] is [Any] || dict["lives"] is [Any] {
+                // TVBox 配置只走专用解析：解析结果为空也不要把 sites 当通用候选再导入一遍
+                return parseTvbox(dict, fallbackGroup: fallbackGroup)
+            }
+
+            // 先按「源清单」解析。{sources}/{list}/{apis}/{items}/{data.list} 里
+            // 的 {name,url} 很容易被 looksLikeMediaLibrary 误判成媒体库，所以顺序不能反。
+            var out: [SourceCandidate] = []
+            for raw in extractSubscriptionList(json) {
+                if let text = raw as? String {
+                    let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard isHTTP(url), isSourceEndpoint(url) else { continue }
+                    let type = inferSourceType(url: url, explicit: nil)
+                    out.append(SourceCandidate(
+                        name: hostname(url),
+                        url: url,
+                        type: type,
+                        protocolType: inferProtocol(url: url, type: type),
+                        group: fallbackGroup
+                    ))
+                    continue
+                }
+                guard let dict = raw as? [String: Any],
+                      let candidate = normalizeCandidate(dict, fallbackGroup: fallbackGroup) else { continue }
+                out.append(candidate)
+            }
+            if !out.isEmpty { return dedupeCandidates(out) }
+
+            // 没有源候选，且正文像媒体库：订阅自身就是一个点播源
+            if extractVodList(json).isEmpty == false || looksLikeMediaLibrary(json) {
+                return [SourceCandidate(
+                    name: source.name.isEmpty ? "订阅媒体库" : source.name,
+                    url: source.url,
+                    type: "vod",
+                    protocolType: "json",
+                    group: fallbackGroup,
+                    headers: source.headers,
+                    remark: "由订阅内容识别为单个采集接口"
+                )]
+            }
+            return []
+        }
+
+        // 声称 JSON 但解析失败：不要降级成 TXT，否则会把 JSON 标点当成 URL
+        if body.hasPrefix("{") || body.hasPrefix("[") {
+            return []
+        }
+
+        // HTML 防护页/错误页/XML 不能当订阅清单解析（否则页面里的 URL 会被导成源）
+        let lower = body.lowercased()
+        if lower.contains("<html") || lower.contains("<!doctype") ||
+            lower.contains("<?xml") || lower.hasPrefix("<rss") ||
+            lower.hasPrefix("<tv") || lower.hasPrefix("<epg") {
+            return []
+        }
+        // JSONP 外壳解析失败同样不要降级成 TXT
+        if lower.contains("jsonp") || lower.contains("callback(") {
+            return []
+        }
+
+        if body.hasPrefix("#EXTM3U") || body.contains("#EXTINF") {
+            return dedupeCandidates(parseSubscriptionM3U(body, source: source, fallbackGroup: fallbackGroup))
+        }
+        return dedupeCandidates(parseSubscriptionText(body, fallbackGroup: fallbackGroup))
+    }
+
+    private static func parseTvbox(_ json: [String: Any], fallbackGroup: String) -> [SourceCandidate] {
+        var out: [SourceCandidate] = []
+
+        if let sites = json["sites"] as? [Any] {
+            for raw in sites {
+                guard let site = raw as? [String: Any] else { continue }
+                let rawAPI = (asString(site["api"]) ?? asString(site["url"]) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // 对齐桌面：TVBox 站点地址去掉末尾斜杠，避免与手加源/其它订阅重复
+                let api = rawAPI.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+                guard isHTTP(api) else { continue }
+                // XML 接口本应用无法解析，导入后只会是死源
+                if api.lowercased().contains("/at/xml") || api.lowercased().contains("at/xml") { continue }
+                let type = asInt(site["type"]) ?? -1
+                if type == 3 { continue }
+                if isSpider(api) { continue }
+                if let searchable = asInt(site["searchable"]), searchable == 0 { continue }
+                let importable = type == 1 || (type < 0 && isCMSAPI(api))
+                guard importable else { continue }
+                out.append(SourceCandidate(
+                    name: trimmedNonEmpty(asString(site["name"])) ?? hostname(api),
+                    url: api,
+                    type: "vod",
+                    protocolType: "json",
+                    group: fallbackGroup,
+                    headers: parseHeaders(site["headers"]),
+                    enabled: asBool(site["enabled"]) ?? true,
+                    remark: trimmedNonEmpty(asString(site["ext"]))
+                ))
+            }
+        }
+
+        if let lives = json["lives"] as? [Any] {
+            for raw in lives {
+                guard let live = raw as? [String: Any] else { continue }
+                let url = (asString(live["url"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isHTTP(url) else { continue }
+                let type = asInt(live["type"]) ?? 0
+                if type != 0 { continue }
+                let lower = url.lowercased()
+                guard lower.contains(".m3u") || lower.contains(".m3u8") || lower.contains(".txt") else { continue }
+                out.append(SourceCandidate(
+                    name: trimmedNonEmpty(asString(live["name"])) ?? hostname(url),
+                    url: url,
+                    type: "live",
+                    protocolType: lower.contains(".txt") ? "txt" : "m3u",
+                    group: fallbackGroup,
+                    headers: parseHeaders(live["headers"]),
+                    enabled: true
+                ))
+            }
+        }
+        return dedupeCandidates(out)
+    }
+
+    private static func extractSubscriptionList(_ json: Any) -> [Any] {
+        if let arr = json as? [Any] { return arr }
+        guard let dict = json as? [String: Any] else { return [] }
+        let keys = ["list", "data", "sources", "sites", "apis", "items", "videos", "rows"]
+        for key in keys {
+            if let arr = dict[key] as? [Any] { return arr }
+        }
+        if let data = dict["data"] as? [String: Any] {
+            for key in keys {
+                if let arr = data[key] as? [Any] { return arr }
+            }
+        }
+        // { "名称": "地址" } 映射
+        var mapped: [[String: Any]] = []
+        for (key, value) in dict {
+            if let s = value as? String, isHTTP(s) {
+                mapped.append(["name": key, "url": s])
+            }
+        }
+        return mapped
+    }
+
+    private static func normalizeCandidate(_ raw: [String: Any], fallbackGroup: String) -> SourceCandidate? {
+        let url = (pickField(raw, ["url", "api", "apiurl", "api_url", "link", "address",
+                                   "endpoint", "site_url", "host", "base"]) as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isHTTP(url) else { return nil }
+
+        // 通用 JSON 里 {name,url} 既可能是源清单，也可能是媒体列表。
+        // 只有显式 API 字段或 URL 本身像采集接口/订阅文件时才当源；
+        // 直链视频留给「媒体库」分支处理。
+        let explicitSourceKeys = ["api", "apiurl", "api_url", "endpoint", "site_url", "host", "base"]
+        let hasExplicitSourceKey = explicitSourceKeys.contains { raw[$0] is String }
+        guard hasExplicitSourceKey || isSourceEndpoint(url) else { return nil }
+
+        let kind = pickField(raw, ["kind", "type", "source_type", "sourcetype", "media_type"])
+        let kindNum = asInt(kind)
+        if kindNum == 3 { return nil }
+        let explicitType: String?
+        if let kindNum {
+            explicitType = kindNum == 0 ? "live" : "vod"
+        } else {
+            explicitType = kind as? String
+        }
+        let type = inferSourceType(url: url, explicit: explicitType)
+        let protocolRaw = pickField(raw, ["protocol", "format", "type_format"])
+        let protocolType = normalizeProtocol(protocolRaw) ?? inferProtocol(url: url, type: type)
+
+        return SourceCandidate(
+            name: trimmedNonEmpty(pickField(raw, ["name", "title", "vod_name", "label", "api_name",
+                                                 "site_name", "sitename"]) as? String) ?? hostname(url),
+            url: url,
+            type: type,
+            protocolType: protocolType,
+            group: trimmedNonEmpty(pickField(raw, ["group", "group_name", "groupname",
+                                                   "category", "cate", "tag", "class"]) as? String) ?? fallbackGroup,
+            headers: parseHeaders(pickField(raw, ["headers", "header"])),
+            enabled: asBool(pickField(raw, ["enabled", "enable", "active", "status"])) ?? true,
+            remark: trimmedNonEmpty(pickField(raw, ["remark", "desc", "description", "note", "comment"]) as? String)
+        )
+    }
+
+    private static func parseSubscriptionM3U(_ text: String, source: SourceItem, fallbackGroup: String) -> [SourceCandidate] {
+        // 单路 HLS 媒体/主清单：整份内容就是一个直播源，不能把每个 .ts 分片拆成源
+        let isMediaPlaylist = text.contains("#EXT-X-TARGETDURATION") ||
+            text.contains("#EXT-X-STREAM-INF") ||
+            text.contains("#EXT-X-MEDIA-SEQUENCE")
+        if isMediaPlaylist {
+            return [SourceCandidate(
+                name: source.name.isEmpty ? "直播源" : source.name,
+                url: source.url,
+                type: "live",
+                protocolType: "m3u",
+                group: fallbackGroup,
+                headers: source.headers
+            )]
+        }
+
+        var out: [SourceCandidate] = []
+        var pendingName: String?
+        var pendingGroup: String?
+        var pendingHeaders: [String: String]?
+
+        for rawLine in text.components(separatedBy: CharacterSet.newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXTINF") {
+                let namePart = line.contains(",") ? String(line[line.lastIndex(of: ",")!...].dropFirst()) : ""
+                pendingName = trimmedNonEmpty(namePart) ?? attr(key: "tvg-name", in: line)
+                pendingGroup = attr(key: "group-title", in: line)
+                pendingHeaders = nil
+                continue
+            }
+            if line.hasPrefix("#EXTVLCOPT") {
+                if let range = line.range(of: "#EXTVLCOPT:(http-referrer|http-user-agent)=(.+)", options: .regularExpression) {
+                    let matched = String(line[range])
+                    let isReferer = matched.lowercased().contains("http-referrer")
+                    let value = matched.split(separator: "=").dropFirst().joined(separator: "=")
+                        .trimmingCharacters(in: .whitespaces)
+                    if pendingHeaders == nil { pendingHeaders = [:] }
+                    pendingHeaders?[isReferer ? "Referer" : "User-Agent"] = value
+                }
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+
+            let url = normalizeUrl(base: source.url, maybeRelative: line)
+            guard isHTTP(url) else { continue }
+            out.append(SourceCandidate(
+                name: pendingName ?? hostname(url),
+                url: url,
+                type: inferSourceType(url: url, explicit: nil),
+                protocolType: inferProtocol(url: url, type: inferSourceType(url: url, explicit: nil)),
+                group: pendingGroup ?? fallbackGroup,
+                headers: pendingHeaders ?? [:]
+            ))
+            pendingName = nil
+            pendingGroup = nil
+            pendingHeaders = nil
+        }
+        return out
+    }
+
+    private static func parseSubscriptionText(_ text: String, fallbackGroup: String) -> [SourceCandidate] {
+        var out: [SourceCandidate] = []
+        for rawLine in text.components(separatedBy: CharacterSet.newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.components(separatedBy: CharacterSet(charactersIn: ",|\t"))
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let rawURL = parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "),;|\"'<>"))
+            guard let url = rawURL, isHTTP(url) else {
+                // 单 token URL
+                if let range = line.range(of: #"https?://\S+"#, options: .regularExpression) {
+                    let u = String(line[range]).trimmingCharacters(in: CharacterSet(charactersIn: "),;|\"'<>"))
+                    if isHTTP(u) {
+                        out.append(SourceCandidate(name: hostname(u), url: u,
+                                                   type: inferSourceType(url: u, explicit: nil),
+                                                   protocolType: inferProtocol(url: u, type: inferSourceType(url: u, explicit: nil)),
+                                                   group: fallbackGroup))
+                    }
+                }
+                continue
+            }
+            let name = parts.count >= 2 ? parts[parts.count - 2] : hostname(url)
+            let group = parts.count >= 3 ? parts[0] : fallbackGroup
+            out.append(SourceCandidate(
+                name: name,
+                url: url,
+                type: inferSourceType(url: url, explicit: nil),
+                protocolType: inferProtocol(url: url, type: inferSourceType(url: url, explicit: nil)),
+                group: group
+            ))
+        }
+        return out
+    }
+
+    private static func dedupeCandidates(_ list: [SourceCandidate]) -> [SourceCandidate] {
+        var seen = Set<String>()
+        var out: [SourceCandidate] = []
+        for candidate in list {
+            let key = candidate.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !seen.contains(key) else { continue }
+            seen.insert(key)
+            out.append(candidate)
+        }
+        return out
+    }
+
+    private static func pickField(_ dict: [String: Any], _ aliases: [String]) -> Any? {
+        var lower: [String: Any] = [:]
+        for (k, v) in dict { lower[k.lowercased()] = v }
+        for alias in aliases {
+            if let v = lower[alias], !(v is NSNull) {
+                if let s = v as? String, s.isEmpty { continue }
+                return v
+            }
+        }
+        return nil
+    }
+
+    private static func parseHeaders(_ raw: Any?) -> [String: String] {
+        if let dict = raw as? [String: Any] {
+            var out: [String: String] = [:]
+            for (k, v) in dict {
+                if let s = asString(v), !s.isEmpty { out[k] = s }
+            }
+            return out
+        }
+        if let s = raw as? String {
+            var out: [String: String] = [:]
+            for line in s.components(separatedBy: CharacterSet.newlines) {
+                guard let idx = line.firstIndex(of: ":") else { continue }
+                let k = String(line[..<idx]).trimmingCharacters(in: .whitespaces)
+                let v = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty && !v.isEmpty { out[k] = v }
+            }
+            return out
+        }
+        return [:]
+    }
+
+    /// 采集接口/订阅文件地址：不能当作视频播放地址
+    private static func isSourceEndpoint(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        let path = lower.split(separator: "?").first.map(String.init) ?? lower
+        return isCollectorUrl(url) || path.hasSuffix(".json") ||
+            lower.contains("provide/vod") || lower.contains("/api.php") ||
+            lower.contains("/api/vod") || lower.contains("/inc/api")
+    }
+
+    private static func isCMSAPI(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        return lower.contains("/api.php/provide/vod") ||
+            lower.contains("provide/vod") ||
+            lower.contains("/inc/api") ||
+            lower.contains("/api/vod")
+    }
+
+    private static func isSpider(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        let path = lower.split(separator: "?").first.map(String.init) ?? lower
+        return path.hasPrefix("csp_") || path.hasSuffix(".jar") || path.hasSuffix(".js") || path.hasSuffix(".py")
+    }
+
+    static func inferSourceType(url: String, explicit: Any?) -> String {
+        let raw = (asString(explicit) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if !raw.isEmpty {
+            if ["live", "iptv", "stream", "m3u", "channel", "tv", "0"].contains(raw) { return "live" }
+            if ["vod", "movie", "video", "api", "collect", "1"].contains(raw) { return "vod" }
+            if raw.contains("直播") || raw.contains("频道") { return "live" }
+            if raw.contains("点播") || raw.contains("影视") { return "vod" }
+        }
+        let lower = url.lowercased()
+        let path = lower.split(separator: "?").first.map(String.init) ?? lower
+        if path.hasSuffix(".m3u") || path.hasSuffix(".m3u8") || path.hasSuffix(".txt") { return "live" }
+        if path.contains("/live/") || path.contains("/iptv/") || path.contains("/channel") { return "live" }
+        if lower.contains("iptv") || lower.contains("live") || lower.contains("channel") { return "live" }
+        return "vod"
+    }
+
+    private static func normalizeProtocol(_ raw: Any?) -> String? {
+        guard let s = asString(raw)?.lowercased(), !s.isEmpty else { return nil }
+        if s.contains("m3u") { return "m3u" }
+        if s.contains("txt") || s.contains("text") { return "txt" }
+        if s.contains("xml") || s.contains("epg") { return "xml" }
+        return "json"
+    }
+
+    private static func inferProtocol(url: String, type: String) -> String {
+        let lower = url.lowercased()
+        let path = lower.split(separator: "?").first.map(String.init) ?? lower
+        if path.hasSuffix(".m3u") || path.hasSuffix(".m3u8") { return "m3u" }
+        if path.hasSuffix(".txt") { return "txt" }
+        if path.hasSuffix(".xml") { return "xml" }
+        if isCollectorUrl(url) { return "json" }
+        return type == "live" ? "m3u" : "json"
+    }
+
+    /// 判断 JSON 是否明显是「源清单」（而不是媒体库）。用于把误加为点播的
+    /// TVBox / JSON 源列表自动转成订阅，避免 parseVodJsonObject 把源地址当播放地址。
+    static func isSubscriptionPayload(_ json: Any) -> Bool {
+        if let dict = json as? [String: Any] {
+            if dict["sites"] is [Any] || dict["lives"] is [Any] { return true }
+            let keys = ["sources", "apis", "list", "data", "items", "videos", "rows"]
+            for key in keys {
+                if let arr = dict[key] as? [[String: Any]], isSourceDescriptorList(arr) { return true }
+            }
+            if let data = dict["data"] as? [String: Any] {
+                for key in keys {
+                    if let arr = data[key] as? [[String: Any]], isSourceDescriptorList(arr) { return true }
+                }
+            }
+        }
+        if let arr = json as? [[String: Any]], isSourceDescriptorList(arr) { return true }
+        return false
+    }
+
+    private static func isSourceDescriptorList(_ arr: [[String: Any]]) -> Bool {
+        guard !arr.isEmpty else { return false }
+        return arr.allSatisfy { item in
+            let keys = Set(item.keys.map { $0.lowercased() })
+            let mediaKeys: Set<String> = ["vod_play_url", "play_url", "vod_name", "vod_id", "vod_pic"]
+            if !keys.isDisjoint(with: mediaKeys) { return false }
+            let urlKeys = ["url", "api", "apiurl", "api_url", "link", "endpoint", "site_url", "host", "base"]
+            guard let url = urlKeys.compactMap({ item[$0] as? String }).first else { return false }
+            // 源清单里的地址通常是采集接口/订阅文件，不是视频直链
+            let lower = url.lowercased()
+            let path = lower.split(separator: "?").first.map(String.init) ?? lower
+            return isCollectorUrl(url) || lower.contains("api.php") ||
+                lower.contains("/api/") || path.hasSuffix(".json")
+        }
+    }
+
+    private static func looksLikeMediaLibrary(_ json: Any, depth: Int = 0) -> Bool {
+        if depth > 3 { return false }
+        if let arr = json as? [Any] {
+            return arr.contains { looksLikeMediaLibrary($0, depth: depth + 1) }
+        }
+        if let dict = json as? [String: Any] {
+            let keys = Set(dict.keys.map { $0.lowercased() })
+            if !keys.isDisjoint(with: ["vod_name", "vod_id", "vod_play_url", "play_url", "vod_pic"]) {
+                return true
+            }
+            if keys.contains("name") &&
+                !keys.isDisjoint(with: ["play_url", "url", "vod_play_url", "pic", "cover"]) &&
+                keys.isDisjoint(with: ["api", "apiurl", "api_url", "endpoint"]) {
+                return true
+            }
+            return dict.values.contains { looksLikeMediaLibrary($0, depth: depth + 1) }
+        }
+        return false
+    }
+
+    // MARK: - 归一化为 VideoFile（对齐 buildEntry）
+
     static func buildEntry(_ source: SourceItem,
                            name: String,
                            url: String,
@@ -306,18 +1057,27 @@ enum SourceParser {
         let mergedHeaders = headers ?? source.headers
         let pathOnly = source.url.split(separator: "?")[0].lowercased()
         let isChannelListSource = source.protocolType == "m3u" || source.protocolType == "txt" ||
+            source.type == "live" ||
             pathOnly.hasSuffix(".m3u") || pathOnly.hasSuffix(".m3u8") || pathOnly.hasSuffix(".txt")
 
         let resolutionLabel = parseResolutionLabel(name: name, remarks: remarks ?? "", url: url)
+        let cover = thumbnail.flatMap { raw -> String? in
+            let value = normalizeEmbeddedURL(raw)
+            guard !value.isEmpty else { return nil }
+            return normalizeUrl(base: source.url, maybeRelative: value)
+        }
 
+        // path 列有 UNIQUE 约束；源条目用 `源ID:URL` 作为合成 path，
+        // 真实播放地址放 networkUrl。这样不同源收录同一地址时不会互相覆盖。
+        let syntheticPath = "\(source.id):\(url)"
         return VideoFile(
-            id: "\(source.id):\(url)",
+            id: syntheticPath,
             name: name,
-            path: url,
+            path: syntheticPath,
             size: 0,
             `extension`: kind.ext,
             folderPath: "源:\(source.name)",
-            thumbnail: thumbnail,
+            thumbnail: cover,
             sourceId: source.id,
             sourceName: source.name,
             sourceType: isChannelListSource ? "live" : source.type,
@@ -325,6 +1085,7 @@ enum SourceParser {
             isHls: kind.isHls,
             isDash: kind.isDash,
             referer: mergedHeaders["Referer"],
+            userAgent: mergedHeaders["User-Agent"],
             remarks: remarks,
             resolutionLabel: resolutionLabel,
             sourceItemId: nil,
@@ -335,15 +1096,36 @@ enum SourceParser {
 
     /// 按 URL 推断媒体类型（对齐 inferMediaUrlKind）
     static func inferMediaUrlKind(_ url: String) -> (ext: String, isHls: Bool, isDash: Bool) {
-        let lower = url.lowercased().split(separator: "?")[0]
-        if lower.hasSuffix(".m3u8") { return (".m3u8", true, false) }
-        if lower.hasSuffix(".mpd") || lower.contains("dash") { return (".mpd", false, true) }
-        if lower.hasSuffix(".mp4") { return (".mp4", false, false) }
-        if lower.hasSuffix(".mkv") { return (".mkv", false, false) }
-        if lower.hasSuffix(".webm") { return (".webm", false, false) }
-        if lower.hasSuffix(".ts") { return (".ts", false, false) }
-        if lower.hasSuffix(".m3u") { return (".m3u", true, false) }
-        return (".mp4", false, false)
+        let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String
+        if let u = URL(string: raw) {
+            path = u.path.lowercased()
+        } else {
+            path = raw.split(separator: "?").first.map(String.init)?.lowercased() ?? raw.lowercased()
+        }
+        if path.hasSuffix(".m3u8") { return (".m3u8", true, false) }
+        if path.hasSuffix(".m3u") { return (".m3u", true, false) }
+        if path.hasSuffix(".mpd") { return (".mpd", false, true) }
+        if path.hasSuffix(".mp4") { return (".mp4", false, false) }
+        if path.hasSuffix(".mkv") { return (".mkv", false, false) }
+        if path.hasSuffix(".webm") { return (".webm", false, false) }
+        if path.hasSuffix(".ts") { return (".ts", false, false) }
+        if path.hasSuffix(".flv") { return (".flv", false, false) }
+        if path.hasSuffix(".mov") { return (".mov", false, false) }
+        if path.hasSuffix(".avi") { return (".avi", false, false) }
+        if path.hasSuffix(".wmv") { return (".wmv", false, false) }
+        if path.hasSuffix(".m4v") { return (".m4v", false, false) }
+        if path.hasSuffix(".mpg") || path.hasSuffix(".mpeg") { return (".mpg", false, false) }
+        if path.hasSuffix(".3gp") { return (".3gp", false, false) }
+        if path.hasSuffix(".rmvb") { return (".rmvb", false, false) }
+        if path.hasSuffix(".rm") { return (".rm", false, false) }
+        if path.hasSuffix(".ogg") { return (".ogg", false, false) }
+        if path.hasSuffix(".ogv") { return (".ogv", false, false) }
+        // 伪后缀/无后缀：在完整 URL（含查询串）里再嗅探一次
+        let lower = raw.lowercased()
+        if lower.contains(".m3u8") { return (".m3u8", true, false) }
+        if lower.contains(".mpd") { return (".mpd", false, true) }
+        return ("http", false, false)
     }
 
     /// 清晰度标签解析（对齐 shared/videoDedupe.ts parseResolutionLabel）

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // 通用组件：视频卡片 / 网格 / 空态 / 骨架屏
 
@@ -6,6 +7,7 @@ struct VideoCard: View {
     let video: VideoFile
     @State private var thumb: UIImage?
     @State private var loadingThumb = false
+    @State private var showingPlaylistPicker = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -55,18 +57,76 @@ struct VideoCard: View {
                     .scaleEffect(x: 1, y: 0.5)
             }
         }
-        .onAppear { loadThumb() }
+        .task(id: video.id) { loadThumb() }
+        .contextMenu {
+            Button {
+                toggleFavorite()
+            } label: {
+                Label(isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? "star.slash" : "star")
+            }
+            if !video.isSource {
+                Button {
+                    showingPlaylistPicker = true
+                } label: {
+                    Label("加入播放列表", systemImage: "text.badge.plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showingPlaylistPicker) {
+            PlaylistPickerView(video: video)
+        }
+    }
+
+    private var isFavorite: Bool {
+        Database.shared.allFavorites().contains { $0.path == video.path }
+    }
+
+    private func toggleFavorite() {
+        if isFavorite {
+            Database.shared.deleteFavorite(path: video.path)
+        } else {
+            Database.shared.upsertFavorite(Favorite(
+                path: video.path,
+                name: video.name,
+                addedAt: Date().timeIntervalSince1970,
+                thumbnail: video.thumbnail,
+                duration: video.duration
+            ))
+        }
     }
 
     private func loadThumb() {
         guard !loadingThumb else { return }
         loadingThumb = true
+
+        // 源视频：远程封面（采集站 vod_pic），带 Referer 防盗链
+        if video.isSource {
+            guard let raw = video.thumbnail, !raw.isEmpty else {
+                loadingThumb = false
+                return
+            }
+            if let cached = RemoteImageService.shared.cachedImage(for: raw) {
+                thumb = cached
+                loadingThumb = false
+                return
+            }
+            Task {
+                let image = await RemoteImageService.shared.image(for: raw, referer: video.referer)
+                await MainActor.run {
+                    if let image { thumb = image }
+                    loadingThumb = false
+                }
+            }
+            return
+        }
+
+        // 本地视频：AVFoundation 截帧
         if let cached = ThumbnailService.shared.thumbURL(for: video) {
             thumb = UIImage(contentsOfFile: cached.path)
             loadingThumb = false
             return
         }
-        ThumbnailService.shared.thumbnail(for: video) { url in
+        _ = ThumbnailService.shared.thumbnail(for: video) { url in
             DispatchQueue.main.async {
                 if let url { thumb = UIImage(contentsOfFile: url.path) }
                 loadingThumb = false
@@ -155,6 +215,70 @@ struct SkeletonGrid: View {
             ForEach(0..<count, id: \.self) { _ in SkeletonCard() }
         }
         .padding(12)
+    }
+}
+
+/// 把视频加入播放列表（长按卡片触发）
+struct PlaylistPickerView: View {
+    let video: VideoFile
+    @Environment(\.dismiss) private var dismiss
+    @State private var playlists: [Playlist] = []
+    @State private var newName = ""
+    @State private var showingNew = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if playlists.isEmpty {
+                    Text("还没有播放列表，先创建一个。")
+                        .foregroundColor(.textSecondary)
+                }
+                ForEach(playlists, id: \.id) { playlist in
+                    Button {
+                        Database.shared.addPlaylistItem(playlistId: playlist.id, videoPath: video.path)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Image(systemName: "list.bullet.rectangle")
+                                .foregroundColor(Color.accent)
+                            Text(playlist.name)
+                            Spacer()
+                            Text("\(Database.shared.playlistItems(id: playlist.id).count)")
+                                .font(.caption)
+                                .foregroundColor(.textSecondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("加入播放列表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showingNew = true } label: { Image(systemName: "plus") }
+                }
+            }
+            .alert("新建播放列表", isPresented: $showingNew) {
+                TextField("名称", text: $newName)
+                Button("创建") {
+                    let name = newName.trimmingCharacters(in: .whitespaces)
+                    guard !name.isEmpty else { return }
+                    let now = Date().timeIntervalSince1970
+                    let playlist = Playlist(id: UUID().uuidString, name: name, createdAt: now, updatedAt: now)
+                    Database.shared.upsertPlaylist(playlist)
+                    newName = ""
+                    reload()
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .onAppear(perform: reload)
+        }
+    }
+
+    private func reload() {
+        playlists = Database.shared.allPlaylists()
     }
 }
 

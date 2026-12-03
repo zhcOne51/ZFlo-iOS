@@ -190,7 +190,7 @@ struct StatsView: View {
                         StatCard(icon: "film.fill", color: .warning, title: "看过影片",
                                  value: "\(stats.videoWatchCount.count)")
                         StatCard(icon: "calendar", color: .favorite, title: "最近 7 天",
-                                 value: "\(last7DaysDuration) 分钟")
+                                 value: "\(last7DaysDuration / 60) 分钟")
                     }
 
                     if !topVideos.isEmpty {
@@ -247,7 +247,13 @@ struct StatsView: View {
         topVideos = stats.videoWatchCount
             .sorted { $0.value > $1.value }
             .prefix(10)
-            .map { (name: $0.key, count: $0.value, duration: stats.videoWatchDuration[$0.key] ?? 0) }
+            .map { key, count in
+                let name = Database.shared.position(key: key)?.name
+                    ?? Database.shared.video(path: key)?.name
+                    ?? Database.shared.video(networkUrl: key)?.name
+                    ?? key
+                return (name: name, count: count, duration: stats.videoWatchDuration[key] ?? 0)
+            }
     }
 }
 
@@ -341,9 +347,9 @@ struct DownloadRow: View {
                     .foregroundColor(.textSecondary)
             }
             Spacer()
-            if task.status == "running" || task.status == "queued" {
+            if task.status == "running" {
                 Button { onAction(.pause) } label: { Image(systemName: "pause.circle").font(.title3) }
-            } else if task.status == "paused" {
+            } else if task.status == "queued" || task.status == "paused" {
                 Button { onAction(.start) } label: { Image(systemName: "play.circle").font(.title3) }
             } else if task.status == "error" {
                 Button { onAction(.start) } label: { Image(systemName: "arrow.clockwise.circle").font(.title3) }

@@ -38,7 +38,7 @@ final class SourceParserTests: XCTestCase {
         #EXTINF:-1,湖南卫视
         https://a.com/hunan.m3u8
         """
-        let source = makeSource()
+        var source = makeSource()
         source.protocolType = "m3u"
         let entries = SourceParser.parseM3uList(text: text, source: source)
         XCTAssertEqual(entries.count, 2)
@@ -54,7 +54,7 @@ final class SourceParserTests: XCTestCase {
         卫视,#genre#
         湖南卫视,https://a.com/hunan.m3u8
         """
-        let source = makeSource()
+        var source = makeSource()
         source.protocolType = "txt"
         let entries = SourceParser.parseTxtList(text: text, source: source)
         XCTAssertEqual(entries.count, 2)
@@ -124,5 +124,52 @@ final class SourceParserTests: XCTestCase {
                        "https://a.com/seg1.ts")
         XCTAssertEqual(SourceParser.normalizeUrl(base: "https://a.com/list.m3u8", maybeRelative: "//cdn.com/x.ts"),
                        "https://cdn.com/x.ts")
+    }
+
+    func testParseSubscriptionTvbox() {
+        let json = """
+        {
+          "sites": [
+            {"name": "采集A", "type": 1, "api": "https://a.com/api.php/provide/vod"},
+            {"name": "Spider", "type": 3, "api": "csp_AppYs"},
+            {"name": "不可搜", "type": 1, "api": "https://b.com/api.php/provide/vod", "searchable": 0}
+          ],
+          "lives": [
+            {"name": "直播A", "type": 0, "url": "https://a.com/live.m3u"}
+          ]
+        }
+        """
+        let sub = SourceItem(id: "sub", name: "订阅", type: "subscription", url: "https://a.com/fun.json")
+        let candidates = SourceParser.parseSubscriptionSources(text: json, source: sub)
+        XCTAssertEqual(candidates.count, 2)
+        XCTAssertEqual(candidates[0].name, "采集A")
+        XCTAssertEqual(candidates[0].type, "vod")
+        XCTAssertEqual(candidates[1].type, "live")
+    }
+
+    func testParseSubscriptionJsonpAndBom() {
+        let text = "\u{FEFF}callback({\"sites\":[{\"name\":\"A\",\"type\":1,\"api\":\"https://a.com/api.php/provide/vod\"}]});"
+        let sub = SourceItem(id: "sub", name: "订阅", type: "subscription", url: "https://a.com/fun.json")
+        let candidates = SourceParser.parseSubscriptionSources(text: text, source: sub)
+        XCTAssertEqual(candidates.count, 1)
+        XCTAssertEqual(candidates[0].url, "https://a.com/api.php/provide/vod")
+    }
+
+    func testParseVodWithoutTotalStillHasEntries() {
+        let json = """
+        {"code": 1, "list": [{"vod_name": "A", "vod_play_url": "https://a.com/a.m3u8"}]}
+        """
+        let entries = SourceParser.parseVodJson(json, source: makeSource())
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].isHls, true)
+    }
+
+    func testParseEscapedJsonUrl() {
+        let json = """
+        {"list": [{"vod_name": "B", "vod_play_url": "https:\\/\\/a.com\\/b.m3u8"}]}
+        """
+        let entries = SourceParser.parseVodJson(json, source: makeSource())
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].networkUrl, "https://a.com/b.m3u8")
     }
 }

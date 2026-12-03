@@ -11,11 +11,11 @@ final class Database {
 
     func migrate() {
         let url = FileSystem.dbURL
-        dbQueue = try? DatabaseQueue(path: url.path)
-        guard dbQueue != nil else {
-            // 回退内存库（极端情况），保证 App 不崩
+        if let queue = try? DatabaseQueue(path: url.path) {
+            dbQueue = queue
+        } else {
+            // 回退内存库（极端情况），保证 App 不崩；仍然要建表，否则所有写入都会失败
             dbQueue = try! DatabaseQueue()
-            return
         }
         do {
         try dbQueue.write { db in
@@ -47,6 +47,7 @@ final class Database {
                     t.column("isHls", .boolean).notNull().defaults(to: false)
                     t.column("isDash", .boolean).notNull().defaults(to: false)
                     t.column("referer", .text)
+                    t.column("userAgent", .text)
                     t.column("remarks", .text)
                     t.column("resolutionLabel", .text)
                     t.column("sourceItemId", .text)
@@ -174,18 +175,89 @@ final class Database {
                     t.column("timestamp", .double).notNull()
                 }
             }
+
+            // 增量迁移：老版本数据库补列（CREATE TABLE IF NOT EXISTS 不会改已有表）
+            try? Self.ensureColumn(db, table: "videos", column: "userAgent", type: "TEXT")
+            try? Self.ensureColumn(db, table: "videos", column: "sourceBatch", type: "INTEGER")
+            try? Self.ensureColumn(db, table: "videos", column: "sourceOrder", type: "INTEGER")
+            try? Self.ensureColumn(db, table: "sources", column: "origin", type: "TEXT NOT NULL DEFAULT 'manual'")
+            try? Self.ensureColumn(db, table: "sources", column: "originSourceId", type: "TEXT")
+            try? Self.ensureColumn(db, table: "sources", column: "subscriptionKey", type: "TEXT")
+            try? Self.ensureColumn(db, table: "sources", column: "pageCursor", type: "TEXT")
         }
         } catch {
-            // 迁移失败：保持内存库可用
+            // 迁移失败：保持内存库可用；DEBUG 下打印方便定位
+            #if DEBUG
+            print("[Database] migrate failed: \(error)")
+            #endif
         }
+    }
+
+    /// 给已有表补列（SQLite 不支持 IF NOT EXISTS ADD COLUMN）
+    private static func ensureColumn(_ db: GRDB.Database, table: String, column: String, type: String) throws {
+        let columns = try Row.fetchAll(db, sql: "PRAGMA table_info(\(table))")
+        let exists = columns.contains { row in
+            (row["name"] as? String)?.caseInsensitiveCompare(column) == .orderedSame
+        }
+        guard !exists else { return }
+        try db.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) \(type)")
     }
 
     // MARK: - 便捷写入
 
     func upsertVideo(_ v: VideoFile) {
         try? dbQueue.write { db in
+            // path 列带 UNIQUE：同一播放地址被多个源收录时，先让位给当前条目，
+            // 否则 upsert 会因唯一约束失败（旧实现会静默丢整条记录）
+            try db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
+                           arguments: [v.path, v.id])
             try v.upsert(db)
         }
+    }
+
+    /// 批量写入（单事务）：源刷新一次几百上千条时避免逐条事务
+    func upsertVideos(_ videos: [VideoFile]) {
+        guard !videos.isEmpty else { return }
+        try? dbQueue.write { db in
+            for v in videos {
+                try db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
+                               arguments: [v.path, v.id])
+                try v.upsert(db)
+            }
+        }
+    }
+
+    /// 原子替换某个源的全部条目：先删旧、再批量写入，避免刷新中途失败留下半套数据。
+    /// 返回是否至少成功写入（调用方据此决定不要把源标成 active）。
+    @discardableResult
+    func replaceVideos(ofSource sourceId: String, with videos: [VideoFile]) -> Bool {
+        var succeeded = false
+        do {
+            try dbQueue.write { db in
+                try VideoFile.filter(Column("sourceId") == sourceId).deleteAll(db)
+                for v in videos {
+                    try db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
+                                   arguments: [v.path, v.id])
+                    try v.upsert(db)
+                }
+            }
+            succeeded = true
+        } catch {
+            // 单条异常不应让整个源变 0 条：回退为逐条写入，跳过失败项
+            #if DEBUG
+            print("[Database] replaceVideos failed for \(sourceId): \(error)")
+            #endif
+            try? dbQueue.write { db in
+                try VideoFile.filter(Column("sourceId") == sourceId).deleteAll(db)
+                for v in videos {
+                    try? db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
+                                    arguments: [v.path, v.id])
+                    try? v.insert(db)
+                }
+                succeeded = true
+            }
+        }
+        return succeeded
     }
 
     func deleteVideo(path: String) {
@@ -216,6 +288,13 @@ final class Database {
         }
     }
 
+    /// 源条目按真实播放地址查找（path 是合成的 `源ID:URL`）
+    func video(networkUrl: String) -> VideoFile? {
+        try? dbQueue.read { db in
+            try VideoFile.filter(Column("networkUrl") == networkUrl).fetchOne(db)
+        }
+    }
+
     func upsertSource(_ s: SourceItem) {
         try? dbQueue.write { db in
             try s.upsert(db)
@@ -232,8 +311,26 @@ final class Database {
         }
     }
 
+    func source(url: String) -> SourceItem? {
+        try? dbQueue.read { db in
+            try SourceItem.filter(Column("url") == url).fetchOne(db)
+        }
+    }
+
+    func sources(originSourceId: String) -> [SourceItem] {
+        (try? dbQueue.read { db in
+            try SourceItem.filter(Column("originSourceId") == originSourceId).fetchAll(db)
+        }) ?? []
+    }
+
+    /// 删除源及其全部条目；订阅源会级联删除派生源
     func deleteSource(id: String) {
         try? dbQueue.write { db in
+            let children = try SourceItem.filter(Column("originSourceId") == id).fetchAll(db)
+            for child in children {
+                try VideoFile.filter(Column("sourceId") == child.id).deleteAll(db)
+                try SourceItem.filter(Column("id") == child.id).deleteAll(db)
+            }
             try SourceItem.filter(Column("id") == id).deleteAll(db)
             try VideoFile.filter(Column("sourceId") == id).deleteAll(db)
         }
@@ -242,6 +339,18 @@ final class Database {
     func deleteVideos(ofSource id: String) {
         try? dbQueue.write { db in
             try VideoFile.filter(Column("sourceId") == id).deleteAll(db)
+        }
+    }
+
+    /// 删除某个本地目录下的全部视频（移除已授权文件夹时用）。
+    /// 用 Swift 前缀判断而不是 SQL LIKE：路径里的 `_`/`%` 会被 LIKE 当通配符误删兄弟目录。
+    func deleteLocalVideos(underPath path: String) {
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        try? dbQueue.write { db in
+            let rows = try VideoFile.filter(Column("sourceId") == nil).fetchAll(db)
+            for video in rows where video.path == path || video.path.hasPrefix(prefix) {
+                try video.delete(db)
+            }
         }
     }
 
@@ -275,6 +384,19 @@ final class Database {
         (try? dbQueue.read { db in
             try PlaylistItem.filter(Column("playlistId") == id).fetchAll(db)
         }) ?? []
+    }
+
+    func addPlaylistItem(playlistId: String, videoPath: String) {
+        guard var playlist = allPlaylists().first(where: { $0.id == playlistId }) else { return }
+        let now = Date().timeIntervalSince1970
+        let order = playlistItems(id: playlistId).count
+        let item = PlaylistItem(playlistId: playlistId, videoPath: videoPath,
+                                sortOrder: order, addedAt: now)
+        try? dbQueue.write { db in
+            try item.upsert(db)
+        }
+        playlist.updatedAt = now
+        upsertPlaylist(playlist)
     }
 
     func upsertFavorite(_ f: Favorite) {
@@ -367,5 +489,17 @@ final class Database {
             try Row.fetchAll(db, sql: "SELECT query FROM search_history ORDER BY timestamp DESC LIMIT 50")
                 .compactMap { $0["query"] as? String }
         }) ?? []
+    }
+
+    func deleteSearchHistory(_ query: String) {
+        try? dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM search_history WHERE query = ?", arguments: [query])
+        }
+    }
+
+    func clearSearchHistory() {
+        try? dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM search_history")
+        }
     }
 }
