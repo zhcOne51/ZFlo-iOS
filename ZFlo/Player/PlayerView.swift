@@ -244,7 +244,7 @@ struct PlayerView: View {
                     let deltaY = value.translation.height
                     if value.location.x < UIScreen.main.bounds.width / 2 {
                         volume = min(1, max(0, 0.7 - deltaY / 600))
-                        presentation.engine.mediaPlayer.audio.volume = Int32(volume * 100)
+                        presentation.engine.mediaPlayer.audio?.volume = Int32(volume * 100)
                     } else {
                         brightness = min(1, max(0, UIScreen.main.brightness - deltaY / 600))
                         UIScreen.main.brightness = brightness

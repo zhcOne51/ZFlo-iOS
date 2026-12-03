@@ -19,7 +19,7 @@ final class Database {
         }
         do {
         try dbQueue.write { db in
-            if !(try? db.tableExists("videos")) ?? false {
+            if (try? db.tableExists("videos")) != true {
                 try db.create(table: "videos") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull().indexed()
@@ -55,7 +55,7 @@ final class Database {
                     t.column("dedupeKey", .text).indexed()
                 }
             }
-            if !(try? db.tableExists("sources")) ?? false {
+            if (try? db.tableExists("sources")) != true {
                 try db.create(table: "sources") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull()
@@ -81,7 +81,7 @@ final class Database {
                     t.column("updatedAt", .double).notNull().defaults(to: 0)
                 }
             }
-            if !(try? db.tableExists("playlists")) ?? false {
+            if (try? db.tableExists("playlists")) != true {
                 try db.create(table: "playlists") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull()
@@ -98,7 +98,7 @@ final class Database {
                     t.primaryKey(["playlistId", "videoPath"])
                 }
             }
-            if !(try? db.tableExists("favorites")) ?? false {
+            if (try? db.tableExists("favorites")) != true {
                 try db.create(table: "favorites") { t in
                     t.column("path", .text).primaryKey()
                     t.column("name", .text).notNull()
@@ -107,7 +107,7 @@ final class Database {
                     t.column("duration", .double)
                 }
             }
-            if !(try? db.tableExists("tags")) ?? false {
+            if (try? db.tableExists("tags")) != true {
                 try db.create(table: "tags") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull().unique(indexed: true)
@@ -115,7 +115,7 @@ final class Database {
                     t.column("createdAt", .double).notNull()
                 }
             }
-            if !(try? db.tableExists("positions")) ?? false {
+            if (try? db.tableExists("positions")) != true {
                 try db.create(table: "positions") { t in
                     t.column("videoKey", .text).primaryKey()
                     t.column("name", .text).notNull()
@@ -128,7 +128,7 @@ final class Database {
                     t.column("thumbnail", .text)
                 }
             }
-            if !(try? db.tableExists("download_tasks")) ?? false {
+            if (try? db.tableExists("download_tasks")) != true {
                 try db.create(table: "download_tasks") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull()
@@ -146,7 +146,7 @@ final class Database {
                     t.column("updatedAt", .double).notNull()
                 }
             }
-            if !(try? db.tableExists("bookmarks")) ?? false {
+            if (try? db.tableExists("bookmarks")) != true {
                 try db.create(table: "bookmarks") { t in
                     t.column("id", .text).primaryKey()
                     t.column("videoKey", .text).notNull().indexed()
@@ -156,7 +156,7 @@ final class Database {
                     t.column("color", .text)
                 }
             }
-            if !(try? db.tableExists("stats")) ?? false {
+            if (try? db.tableExists("stats")) != true {
                 try db.create(table: "stats") { t in
                     t.column("key", .text).primaryKey()
                     t.column("totalWatchTime", .double).notNull().defaults(to: 0)
@@ -167,7 +167,7 @@ final class Database {
                     t.column("lastUpdated", .double).notNull().defaults(to: 0)
                 }
             }
-            if !(try? db.tableExists("search_history")) ?? false {
+            if (try? db.tableExists("search_history")) != true {
                 try db.create(table: "search_history") { t in
                     t.column("id", .integer).primaryKey(autoincrement: true)
                     t.column("query", .text).notNull()

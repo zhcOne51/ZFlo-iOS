@@ -17,12 +17,12 @@ enum SourceParser {
 
     /// 是否为苹果 CMS 风格采集接口地址（可翻页）
     static func isCollectorUrl(_ rawUrl: String) -> Bool {
-        let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if url.isEmpty { return false }
-        return url.lowercased().contains("api.php") ||
-            url.lowercased().contains("provide/vod") ||
-            url.lowercased().contains("/inc/api") ||
-            url.lowercased().contains("/api/vod")
+        return url.contains("api.php") ||
+            url.contains("provide/vod") ||
+            url.contains("/inc/api") ||
+            url.contains("/api/vod")
     }
 
     // MARK: - M3U 解析（对齐 parseM3uList）
@@ -96,7 +96,7 @@ enum SourceParser {
 
     static func attr(key: String, in line: String) -> String? {
         let pattern = "\(key)=\"([^\"]*)\""
-        guard let range = line.range(of: pattern, options: .regularExpression, range: line.startIndex..<line.endIndex) else { return nil }
+        guard let range = line.range(of: pattern, options: .regularExpression) else { return nil }
         let matched = String(line[range])
         guard let innerStart = matched.firstIndex(of: "\""), let innerEnd = matched.lastIndex(of: "\"") else { return nil }
         return String(matched[matched.index(after: innerStart)..<innerEnd])
@@ -205,7 +205,7 @@ enum SourceParser {
     /// 简介清洗：去标签、解实体、压空白（对齐 cleanVodDescription）
     static func cleanDescription(_ raw: String) -> String {
         var text = String(raw.prefix(20000))
-        var replacements: [(String, String)] = [
+        let replacements: [(String, String)] = [
             ("<br\\s*/?>", "\n"), ("</p\\s*>", "\n"),
             ("<[^>]*>", " "),
             ("&nbsp;|&#160;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
@@ -230,7 +230,7 @@ enum SourceParser {
         if trimmed.hasPrefix("[") {
             if let data = trimmed.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                var result: [(String, String)] = []
+                var result: [(name: String, url: String)] = []
                 for (i, item) in arr.enumerated() {
                     let name: String
                     let url: String
@@ -249,9 +249,11 @@ enum SourceParser {
             }
         }
 
-        // `$$$` 多线路 → `#` 集数 → `$` 名称地址
-        let groups = trimmed.components(separatedBy: "$$$").compactMap { group -> [(String, String)]? in
-            let segs = group.components(separatedBy: "#").compactMap { seg -> (String, String)? in
+        // `$$$` 多线路 → `#` 集数 → `$` 名称地址（显式循环避免泛型推断问题）
+        var groups: [[(name: String, url: String)]] = []
+        for group in trimmed.components(separatedBy: "$$$") {
+            var segs: [(name: String, url: String)] = []
+            for seg in group.components(separatedBy: "#") {
                 let parts = seg.split(separator: "$", maxSplits: 1, omittingEmptySubsequences: true)
                 let name: String
                 let url: String
@@ -263,20 +265,20 @@ enum SourceParser {
                     url = seg.trimmingCharacters(in: .whitespaces)
                 }
                 let lower = url.lowercased()
-                guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
-                return (name.isEmpty ? "播放" : name, url)
+                guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { continue }
+                segs.append((name.isEmpty ? "播放" : name, url))
             }
-            return segs.isEmpty ? nil : segs
+            if !segs.isEmpty { groups.append(segs) }
         }
         guard !groups.isEmpty else { return [] }
 
         // 优先含 m3u8 的线路
-        if let preferred = groups.first(where: { group in
-            group.contains(where: { play in
+        for group in groups {
+            if group.contains(where: { play in
                 play.url.lowercased().contains(".m3u8") || play.url.lowercased().contains("m3u8?")
-            })
-        }) {
-            return preferred
+            }) {
+                return group
+            }
         }
         return groups[0]
     }
@@ -301,8 +303,7 @@ enum SourceParser {
                            overview: String? = nil,
                            headers: [String: String]? = nil) -> VideoFile {
         let kind = inferMediaUrlKind(url)
-        let sourceHeaders = source.headers
-        let mergedHeaders = headers ?? sourceHeaders
+        let mergedHeaders = headers ?? source.headers
         let pathOnly = source.url.split(separator: "?")[0].lowercased()
         let isChannelListSource = source.protocolType == "m3u" || source.protocolType == "txt" ||
             pathOnly.hasSuffix(".m3u") || pathOnly.hasSuffix(".m3u8") || pathOnly.hasSuffix(".txt")
@@ -348,7 +349,6 @@ enum SourceParser {
     /// 清晰度标签解析（对齐 shared/videoDedupe.ts parseResolutionLabel）
     static func parseResolutionLabel(name: String, remarks: String, url: String) -> String? {
         let source = [name, remarks, url].joined(separator: " ")
-        // 常见清晰度标记
         let patterns = ["4K", "1080P", "1080", "720P", "720", "超清", "高清", "标清"]
         for p in patterns {
             if source.uppercased().contains(p.uppercased()) { return p.uppercased() }
@@ -359,7 +359,6 @@ enum SourceParser {
     /// 标题归一化（对齐 normalizeVideoTitle，跨源去重键）
     static func normalizeTitle(_ title: String) -> String {
         var t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 去常见修饰：清晰度/集数/年份尾巴
         t = t.replacingOccurrences(of: #"(?:[\[\(【《].*?[\]\)】》])"#, with: "", options: .regularExpression)
         t = t.replacingOccurrences(of: #"第?\s*[0-9一二三四五六七八九十百]+\s*[集话期]"#, with: "", options: .regularExpression)
         t = t.replacingOccurrences(of: #"\d{4}"#, with: "", options: .regularExpression)
