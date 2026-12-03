@@ -23,7 +23,7 @@ final class Database {
                 try db.create(table: "videos") { t in
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull().indexed()
-                    t.column("path", .text).notNull().unique(indexed: true)
+                    t.column("path", .text).notNull().unique()
                     t.column("size", .integer).notNull().defaults(to: 0)
                     t.column("extension", .text).notNull()
                     t.column("folderPath", .text).notNull().indexed()
@@ -60,7 +60,7 @@ final class Database {
                     t.column("id", .text).primaryKey()
                     t.column("name", .text).notNull()
                     t.column("type", .text).notNull().defaults(to: "vod")
-                    t.column("url", .text).notNull().unique(indexed: true)
+                    t.column("url", .text).notNull().unique()
                     t.column("group", .text).notNull().defaults(to: "")
                     t.column("protocol", .text)
                     t.column("enabled", .boolean).notNull().defaults(to: true)
@@ -110,7 +110,7 @@ final class Database {
             if (try? db.tableExists("tags")) != true {
                 try db.create(table: "tags") { t in
                     t.column("id", .text).primaryKey()
-                    t.column("name", .text).notNull().unique(indexed: true)
+                    t.column("name", .text).notNull().unique()
                     t.column("color", .text).notNull().defaults(to: "#5AC8FA")
                     t.column("createdAt", .double).notNull()
                 }
