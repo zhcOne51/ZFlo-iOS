@@ -21,7 +21,7 @@ settings:
     DEVELOPMENT_TEAM: ""
     PRODUCT_BUNDLE_IDENTIFIER: com.zflo.player.ios
     INFOPLIST_FILE: ZFlo/Info.plist
-    ENABLE_USER_SCRIPT_SANDBOXING: "YES"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
     # CocoaPods use_frameworks! 生成的聚合框架，由 xcworkspace 注入链接
     # 这里不显式声明 framework 依赖，避免 xcodegen 找不到路径报错
 targets:
