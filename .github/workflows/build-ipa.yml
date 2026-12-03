@@ -16,6 +16,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Select latest Xcode (iOS 26 SDK for Liquid Glass)
+        run: |
+          echo "Available Xcode installations:"
+          ls /Applications | grep -i "^Xcode" || true
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          echo "Selected: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+
       # 缓存 CocoaPods 下载（VLCKit 几百 MB，只下载一次；命中后 pod install 秒级）
       - name: Cache CocoaPods
         uses: actions/cache@v4

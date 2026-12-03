@@ -4,7 +4,7 @@
 # 本机网络受限时可设 USE_TUNA_MIRROR=1 使用清华镜像源（需能 clone 其 git specs）
 source 'https://mirrors.tuna.tsinghua.edu.cn/git/CocoaPods/Specs.git' if ENV['USE_TUNA_MIRROR']
 
-platform :ios, '16.0'
+platform :ios, '26.0'
 
 target 'ZFlo' do
   use_frameworks!

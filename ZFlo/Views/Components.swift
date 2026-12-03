@@ -11,7 +11,7 @@ struct VideoCard: View {
         VStack(alignment: .leading, spacing: 4) {
             ZStack {
                 RoundedRectangle(cornerRadius: Thumb.corner)
-                    .fill(.ultraThinMaterial)
+                    .fill(.clear)
                 if let thumb {
                     Image(uiImage: thumb)
                         .resizable()
@@ -41,6 +41,7 @@ struct VideoCard: View {
             }
             .aspectRatio(Thumb.ratio, contentMode: .fit)
             .frame(maxWidth: .infinity)
+            .glassEffect(.regular, in: .rect(cornerRadius: Thumb.corner))
 
             Text(video.name)
                 .font(.caption)
@@ -107,7 +108,7 @@ struct EmptyStateView: View {
                 .font(.system(size: 44))
                 .foregroundColor(.textTertiary)
                 .padding(24)
-                .background(Color.surfaceElevated, in: Circle())
+                .glassEffect(.regular, in: .circle)
             Text(title)
                 .font(.headline)
                 .foregroundColor(.textPrimary)

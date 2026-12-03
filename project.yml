@@ -2,7 +2,7 @@ name: ZFlo
 options:
   bundleIdPrefix: com.zflo
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "26.0"
   xcodeVersion: "15.0"
   createIntermediateGroups: true
 configs:
@@ -14,7 +14,7 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     SWIFT_EMIT_LOC_STRINGS: "YES"
     CODE_SIGN_STYLE: Manual
     CODE_SIGNING_ALLOWED: "NO"

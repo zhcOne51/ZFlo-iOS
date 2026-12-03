@@ -221,7 +221,7 @@ struct PlayerView: View {
         }
         .padding(.horizontal)
         .padding(.bottom, 20)
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+        .glassEffect(.regular, in: .rect(cornerRadius: 24))
     }
 
     // MARK: - 手势

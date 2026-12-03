@@ -6,22 +6,7 @@ struct RootView: View {
     @State private var tab: Tab = .library
 
     init() {
-        // 液态玻璃风格：TabBar / NavigationBar 半透明毛玻璃
-        let tabAppearance = UITabBarAppearance()
-        tabAppearance.configureWithTransparentBackground()
-        tabAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
-        tabAppearance.backgroundColor = UIColor(white: 0.06, alpha: 0.35)
-        UITabBar.appearance().standardAppearance = tabAppearance
-        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
-
-        let navAppearance = UINavigationBarAppearance()
-        navAppearance.configureWithTransparentBackground()
-        navAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
-        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
-        navAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
-        UINavigationBar.appearance().standardAppearance = navAppearance
-        UINavigationBar.appearance().scrollEdgeAppearance = navAppearance
-        UINavigationBar.appearance().compactAppearance = navAppearance
+        // iOS 26：系统 TabBar / NavigationBar 自动应用 Liquid Glass，无需自定义
     }
 
     var body: some View {
@@ -87,7 +72,7 @@ struct MiniPlayerBar: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
         .padding(.horizontal, 12)
     }
 }
