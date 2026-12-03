@@ -169,7 +169,7 @@ final class DownloadService: NSObject, ObservableObject {
                 let (data, response) = try await URLSession.shared.data(for: req)
                 let httpResp = response as? HTTPURLResponse
                 guard let httpResp, (200...299).contains(httpResp.statusCode) || httpResp.statusCode == 206 else {
-                    fail(taskID: taskID, error: "HTTP \(http.statusCode)")
+                    fail(taskID: taskID, error: "HTTP \(httpResp?.statusCode ?? 0)")
                     return
                 }
                 try handle.seek(toOffset: UInt64(offset))
