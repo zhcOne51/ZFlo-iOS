@@ -7,7 +7,6 @@ import Combine
 struct LibraryView: View {
     @EnvironmentObject var appState: AppState
     @State private var videos: [VideoFile] = []
-    @State private var sourceItems: [SourceItem] = []
     @State private var folderRoots: [LibraryFolder] = []
     @State private var loading = true
     @State private var searchText = ""
@@ -84,12 +83,9 @@ struct LibraryView: View {
         }
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
-            // 后台子源刷新只更新源列表，不重复全库扫描
+            // 后台源刷新只重读视频表，不重复全库扫描
             DispatchQueue.main.async {
-                sourceItems = Database.shared.allSources().sorted { lhs, rhs in
-                    if lhs.isSubscription != rhs.isSubscription { return lhs.isSubscription }
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                }
+                videos = Database.shared.allVideos()
             }
         }
     }
@@ -198,51 +194,42 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var sourceVideosList: some View {
-        if sourceItems.isEmpty {
+        if sourceVideos.isEmpty {
             EmptyStateView(icon: "antenna.radiowaves.left.and.right",
-                           title: "还没有片源",
-                           subtitle: "去「片源」页添加订阅源或采集接口",
+                           title: "还没有片源视频",
+                           subtitle: "去「片源」页添加订阅源或采集接口，刷新后源视频会出现在这里",
                            actionTitle: "去添加") {
                 appState.currentTab = .sources
             }
         } else {
-            List {
-                ForEach(sourceItems) { source in
-                    NavigationLink {
-                        SourceDetailView(source: source)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: source.isSubscription ? "square.stack.3d.up.fill" :
-                                    (source.type == "live" ? "dot.radiowaves.left.and.right" : "film.stack"))
-                                .foregroundColor(source.enabled ? Color.accent : .textTertiary)
-                                .font(.title3)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(source.name).font(.subheadline.weight(.medium))
-                                HStack(spacing: 6) {
-                                    Text(source.isSubscription ? "订阅 · \(source.itemCount) 个子源" :
-                                            (source.type == "live" ? "直播" : "点播") + " · \(source.itemCount) 条")
-                                        .font(.caption2)
-                                        .foregroundColor(.textSecondary)
-                                    if let err = source.lastError, source.status == "error" {
-                                        Text(err).font(.caption2).foregroundColor(.danger).lineLimit(1)
-                                    }
-                                }
-                            }
-                            Spacer()
-                            if !source.enabled {
-                                Text("已禁用").font(.caption2).foregroundColor(.textTertiary)
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
+            VideoGrid(videos: sourceVideos, onPlay: play)
         }
     }
 
+    /// 全部 = 本地视频（按名称）+ 所有源视频（按来源/加载顺序），不再按源分 Section
     private var displayVideos: [VideoFile] {
+        localVideos + sourceVideos
+    }
+
+    private var localVideos: [VideoFile] {
         videos.filter { !$0.isSource }
+            .sorted { NaturalCompare.compare($0.name, $1.name) < 0 }
+    }
+
+    /// 所有源的视频放在同一个数组里；同源内按加载批次/顺序，源之间按源名。
+    private var sourceVideos: [VideoFile] {
+        videos.filter(\.isSource).sorted { lhs, rhs in
+            let n1 = lhs.sourceName ?? ""
+            let n2 = rhs.sourceName ?? ""
+            if n1 != n2 { return NaturalCompare.compare(n1, n2) < 0 }
+            let b1 = lhs.sourceBatch ?? 0
+            let b2 = rhs.sourceBatch ?? 0
+            if b1 != b2 { return b1 < b2 }
+            let o1 = lhs.sourceOrder ?? 0
+            let o2 = rhs.sourceOrder ?? 0
+            if o1 != o2 { return o1 < o2 }
+            return NaturalCompare.compare(lhs.name, rhs.name) < 0
+        }
     }
 
     private var recentVideos: [VideoFile] {
@@ -267,15 +254,10 @@ struct LibraryView: View {
         Task.detached(priority: .userInitiated) {
             VideoLibraryService.shared.syncLibrary()
             let all = Database.shared.allVideos()
-            let sources = Database.shared.allSources().sorted { lhs, rhs in
-                if lhs.isSubscription != rhs.isSubscription { return lhs.isSubscription }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
             let folders = FileSystem.loadFolders()
             DispatchQueue.main.async {
                 self.videos = all
                 self.folderRoots = folders
-                self.sourceItems = sources
                 self.loading = false
             }
         }

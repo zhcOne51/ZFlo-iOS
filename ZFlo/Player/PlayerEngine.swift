@@ -127,21 +127,25 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func seek(to seconds: Double) {
         isSeeking = true
-        let target = max(0, seconds)
+        var target = max(0, seconds)
         if duration > 1 {
-            let pos = Float(target / duration)
-            mediaPlayer.position = min(1, max(0, pos))
+            target = min(target, max(0, duration - 0.5))
+            mediaPlayer.position = min(1, max(0, Float(target / duration)))
         } else {
+            // 时长未知（部分 HLS）时直接设 time，position 没有可用的分母
             mediaPlayer.time = VLCTime(int: Int32(target * 1000))
         }
         currentTime = target
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.isSeeking = false
         }
     }
 
     func seekRelative(_ delta: Double) {
-        seek(to: max(0, currentTime + delta))
+        // currentTime 每 0.5s 才刷新一次；优先用 VLC 当前时间，避免连续快进叠加偏差
+        let vlcTime = Double(mediaPlayer.time.intValue) / 1000.0
+        let base = vlcTime > 0 ? vlcTime : currentTime
+        seek(to: base + delta)
     }
 
     func setRate(_ rate: Float) {

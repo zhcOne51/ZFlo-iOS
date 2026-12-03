@@ -19,23 +19,33 @@ struct PlayerView: View {
     @State private var controlsTimer: DispatchWorkItem?
     @State private var volume: Double = 0.7
     @State private var brightness: Double = UIScreen.main.brightness
-    @State private var gestureBasis: Double = 0
-    @State private var lastDragX: CGFloat = 0
     @State private var seekingFlash = false
+    @State private var dragAxis: DragAxis?
+    @State private var dragStartTime: Double = 0
+    @State private var dragStartVolume: Double = 0.7
+    @State private var dragStartBrightness: Double = UIScreen.main.brightness
+    @State private var seekPreview: Double?
+    @State private var lastSeekAt: TimeInterval = 0
+
+    private enum DragAxis { case horizontal, vertical }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // VLC 视频层（单击显隐 / 双击快进，用 exclusive 避免双击误触单击）
+            // VLC 视频层
             VLCVideoViewRepresentable(player: presentation.engine)
                 .ignoresSafeArea()
+
+            // 透明手势层：必须盖在 VLC 的 UIView 上，否则播放后点击会被
+            // UIViewRepresentable 吞掉，控制条无法再次调出。
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
                 .contentShape(Rectangle())
-                .gesture(
-                    TapGesture(count: 2).onEnded { doubleTap() }
-                        .exclusively(before: TapGesture(count: 1).onEnded { toggleControls() })
-                )
+                .gesture(tapGesture)
                 .gesture(dragGesture)
+                .allowsHitTesting(true)
 
             // 加载态
             if presentation.engine.isBuffering {
@@ -69,7 +79,8 @@ struct PlayerView: View {
                 VStack {
                     Spacer()
                     Text(String(format: "%02d:%02d / %02d:%02d",
-                                Int(presentation.engine.currentTime) / 60, Int(presentation.engine.currentTime) % 60,
+                                Int(seekPreview ?? presentation.engine.currentTime) / 60,
+                                Int(seekPreview ?? presentation.engine.currentTime) % 60,
                                 Int(presentation.engine.duration) / 60, Int(presentation.engine.duration) % 60))
                         .font(.title3.monospacedDigit())
                         .padding(.horizontal, 20).padding(.vertical, 10)
@@ -90,6 +101,14 @@ struct PlayerView: View {
             scheduleHide()
             // 防止息屏
             UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onChange(of: presentation.engine.isPlaying) { playing in
+            if playing {
+                scheduleHide()
+            } else {
+                controlsTimer?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+            }
         }
         .onDisappear {
             // 只停止息屏保护；收起全屏时继续在 mini 播放条播放，
@@ -174,7 +193,11 @@ struct PlayerView: View {
                 Button { presentation.engine.seekRelative(-10) } label: {
                     Image(systemName: "gobackward.10").font(.title2)
                 }
-                Button { presentation.toggle() } label: {
+                Button {
+                    presentation.toggle()
+                    controlsVisible = true
+                    scheduleHide()
+                } label: {
                     Image(systemName: presentation.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 44))
                 }
@@ -245,33 +268,64 @@ struct PlayerView: View {
 
     // MARK: - 手势
 
+    private var tapGesture: some Gesture {
+        SpatialTapGesture(count: 2)
+            .exclusively(before: SpatialTapGesture(count: 1))
+            .onEnded { value in
+                switch value {
+                case .first(let doubleTap):
+                    doubleTap(at: doubleTap.location)
+                case .second:
+                    toggleControls()
+                }
+            }
+    }
+
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
-                scheduleHide()
-                if lastDragX == 0 { lastDragX = value.translation.width; return }
-                let deltaX = value.translation.width - lastDragX
-                lastDragX = value.translation.width
+                if dragAxis == nil {
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) > 12 || abs(dy) > 12 else { return }
+                    dragAxis = abs(dx) > abs(dy) * 1.4 ? .horizontal : .vertical
+                    dragStartTime = presentation.engine.currentTime
+                    dragStartVolume = volume
+                    dragStartBrightness = UIScreen.main.brightness
+                    lastSeekAt = 0
+                }
+                guard let axis = dragAxis else { return }
+                let width = max(1, UIScreen.main.bounds.width)
 
-                // 左右滑 seek（宽手势，>20px 才触发）
-                if abs(value.translation.width) > abs(value.translation.height) * 1.5 {
-                    let seekDelta = Double(deltaX) / UIScreen.main.bounds.width * 120
-                    presentation.engine.seekRelative(seekDelta)
+                switch axis {
+                case .horizontal:
+                    let target = max(0, dragStartTime + Double(value.translation.width) / Double(width) * 120)
+                    seekPreview = target
                     seekingFlash = true
-                } else if abs(value.translation.height) > abs(value.translation.width) * 1.5 {
-                    // 上下滑音量/亮度：左半屏音量，右半屏亮度
-                    let deltaY = value.translation.height
-                    if value.location.x < UIScreen.main.bounds.width / 2 {
-                        volume = min(1, max(0, 0.7 - deltaY / 600))
+                    let now = Date().timeIntervalSince1970
+                    if now - lastSeekAt > 0.18 {
+                        lastSeekAt = now
+                        presentation.engine.seek(to: target)
+                    }
+                case .vertical:
+                    let dy = Double(value.translation.height)
+                    if value.location.x < width / 2 {
+                        volume = min(1, max(0, dragStartVolume - dy / 600))
                         presentation.engine.mediaPlayer.audio?.volume = Int32(volume * 100)
                     } else {
-                        brightness = min(1, max(0, UIScreen.main.brightness - deltaY / 600))
+                        brightness = min(1, max(0, dragStartBrightness - dy / 600))
                         UIScreen.main.brightness = brightness
                     }
                 }
+                scheduleHide()
             }
             .onEnded { _ in
-                lastDragX = 0
+                if dragAxis == .horizontal, let target = seekPreview {
+                    presentation.engine.seek(to: target)
+                }
+                dragAxis = nil
+                seekPreview = nil
+                lastSeekAt = 0
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekingFlash = false }
                 scheduleHide()
             }
@@ -283,21 +337,38 @@ struct PlayerView: View {
         dismiss()
     }
 
-    private func doubleTap() {
-        // 双击：快进 10s（简化；左右侧区分见 dragGesture）
-        presentation.engine.seekRelative(10)
+    private func doubleTap(at location: CGPoint) {
+        let width = max(1, UIScreen.main.bounds.width)
+        controlsVisible = true
+        if location.x < width * 0.33 {
+            seekBy(-10)
+        } else if location.x > width * 0.66 {
+            seekBy(10)
+        } else {
+            presentation.toggle()
+        }
+        scheduleHide()
+    }
+
+    private func seekBy(_ delta: Double) {
+        presentation.engine.seekRelative(delta)
         seekingFlash = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekingFlash = false }
-        scheduleHide()
     }
 
     private func toggleControls() {
         withAnimation(.easeInOut(duration: 0.2)) { controlsVisible.toggle() }
-        if controlsVisible { scheduleHide() }
+        if controlsVisible {
+            scheduleHide()
+        } else {
+            controlsTimer?.cancel()
+        }
     }
 
     private func scheduleHide() {
         controlsTimer?.cancel()
+        // 暂停/缓冲中不自动隐藏，避免用户找不到控制条
+        guard presentation.engine.isPlaying else { return }
         let work = DispatchWorkItem {
             withAnimation(.easeInOut(duration: 0.3)) { self.controlsVisible = false }
         }
