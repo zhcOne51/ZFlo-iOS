@@ -94,6 +94,7 @@ struct ParserResultView: View {
     let url: String
     @State var videos: [VideoExtractorService.ExtractedVideo] = []
     @State var error: String?
+    @EnvironmentObject var appState: AppState
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
