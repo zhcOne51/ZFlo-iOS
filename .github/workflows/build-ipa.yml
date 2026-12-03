@@ -49,6 +49,8 @@ jobs:
       - name: Build unsigned IPA
         run: |
           set -e
+          set -o pipefail
+          mkdir -p build
           xcodebuild -workspace ZFlo.xcworkspace \
             -scheme ZFlo \
             -configuration Release \
@@ -58,7 +60,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             -derivedDataPath build/DerivedData \
-            build
+            build 2>&1 | tee build/build.log
           APP_PATH=build/DerivedData/Build/Products/Release-iphoneos/ZFlo.app
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
@@ -74,6 +76,15 @@ jobs:
           tag_name: build-${{ github.run_id }}
           name: ZFlo iOS build ${{ github.run_number }}
           files: build/ZFlo-unsigned.ipa
+          prerelease: true
+
+      - name: Publish build log on failure
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-log-${{ github.run_id }}
+          name: ZFlo build log ${{ github.run_number }}
+          files: build/build.log
           prerelease: true
 
       - name: Upload build logs on failure
