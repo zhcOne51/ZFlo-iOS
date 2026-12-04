@@ -24,6 +24,8 @@ struct PlaylistsView: View {
                 .onDelete(perform: deletePlaylists)
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Color.background)
             .overlay {
                 if playlists.isEmpty {
                     EmptyStateView(icon: "list.bullet.rectangle", title: "还没有播放列表", subtitle: "从视频长按或详情里加入")
@@ -106,7 +108,10 @@ struct PlaylistDetailView: View {
     private func loadVideos() {
         let items = Database.shared.playlistItems(id: playlist.id)
             .sorted { $0.sortOrder < $1.sortOrder }
-        videos = items.compactMap { Database.shared.video(path: $0.videoPath) }
+        // 源视频按 networkUrl 兜底，避免加入列表后源条目丢失
+        videos = items.compactMap {
+            Database.shared.video(path: $0.videoPath) ?? Database.shared.video(networkUrl: $0.videoPath)
+        }
     }
 
     private func play(_ video: VideoFile) {
@@ -131,10 +136,7 @@ struct FavoritesView: View {
                     List {
                         ForEach(favorites, id: \.path) { fav in
                             Button {
-                                if let video = Database.shared.video(path: fav.path) {
-                                    let presentation = PlayerPresentation(video: video, queue: [video])
-                                    appState.player = presentation
-                                }
+                                play(fav)
                             } label: {
                                 HStack(spacing: 12) {
                                     RoundedRectangle(cornerRadius: 6)
@@ -157,11 +159,26 @@ struct FavoritesView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.background)
                 }
             }
             .navigationTitle("收藏")
             .onAppear(perform: reload)
+            .onReceive(NotificationCenter.default.publisher(for: .zfloFavoritesDidChange)) { _ in
+                reload()
+            }
         }
+    }
+
+    private func play(_ fav: Favorite) {
+        // 本地视频按 path 查；源视频收藏的是合成 path（源ID:URL），先按 path 查，
+        // 查不到再按 networkUrl 兜底，避免收藏源视频点了没反应。
+        let video = Database.shared.video(path: fav.path)
+            ?? Database.shared.video(networkUrl: fav.path)
+        guard let video else { return }
+        let queue = VideoLibraryService.shared.queueFor(video: video, in: Database.shared.allVideos())
+        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 
     private func reload() {
@@ -213,6 +230,7 @@ struct StatsView: View {
                 .padding()
             }
             .navigationTitle("统计")
+            .background(Color.background.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingSettings = true } label: {
@@ -308,6 +326,8 @@ struct DownloadsView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.background)
                 }
             }
             .navigationTitle("下载")

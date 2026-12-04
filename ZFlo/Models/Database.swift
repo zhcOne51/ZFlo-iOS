@@ -474,6 +474,8 @@ final class Database {
     func addSearchHistory(_ q: String) {
         guard !q.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         try? dbQueue.write { db in
+            // 同一关键词只保留最新一条（与桌面端一致：重复搜索不产生重复历史）
+            try db.execute(sql: "DELETE FROM search_history WHERE query = ?", arguments: [q])
             var h = SearchHistory(query: q, timestamp: Date().timeIntervalSince1970)
             try h.insert(db)
             // 保留最近 50 条

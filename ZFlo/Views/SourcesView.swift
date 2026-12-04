@@ -2,45 +2,35 @@ import SwiftUI
 import UIKit
 import Combine
 
-/// 片源管理：订阅源 / 点播源 / 直播源列表 + 添加/编辑/刷新/偏好/详情
+/// 片源：照抄手机网页版 SourcesView.jsx
+/// 顶部源 chips 横滑筛选 + 卡片网格 + 触底自动加载更多（无感下滑刷新）
+/// 源管理（添加/编辑/删除/刷新）收进右上角菜单。
 struct SourcesView: View {
     @EnvironmentObject var appState: AppState
     @State private var sources: [SourceItem] = []
-    @State private var refreshingIds: Set<String> = []
+    @State private var videos: [VideoFile] = []
+    @State private var scope: String = "all"           // all / sourceId
+    @State private var loading = false
+    @State private var loadingMore = false
+    @State private var hasMore = false
+    @State private var total = 0
     @State private var refreshingAll = false
-    @State private var progress: (done: Int, total: Int)?
     @State private var showingAdd = false
     @State private var showingPreferences = false
+    @State private var showingManage = false
     @State private var editing: SourceItem?
     @State private var errorText: String?
+    @State private var pickerVideo: VideoFile?
 
     var body: some View {
         NavigationStack {
-            List {
-                if !subscriptions.isEmpty {
-                    Section("订阅") {
-                        ForEach(subscriptions) { source in
-                            row(source)
-                        }
-                    }
+            VStack(spacing: 0) {
+                if !sources.isEmpty {
+                    chipsBar
                 }
-                if !regularSources.isEmpty {
-                    Section("片源") {
-                        ForEach(regularSources) { source in
-                            row(source)
-                        }
-                    }
-                }
+                content
             }
-            .listStyle(.insetGrouped)
-            .overlay {
-                if sources.isEmpty {
-                    EmptyStateView(icon: "antenna.radiowaves.left.and.right",
-                                   title: "添加片源",
-                                   subtitle: "支持采集接口（苹果CMS）、M3U/TXT 直播源、TVBox 订阅",
-                                   actionTitle: "添加源") { showingAdd = true }
-                }
-            }
+            .background(Color.background.ignoresSafeArea())
             .navigationTitle("片源")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -48,15 +38,21 @@ struct SourcesView: View {
                         if refreshingAll {
                             ProgressView()
                         }
-                        Button { showingPreferences = true } label: {
-                            Image(systemName: "gearshape")
-                        }
-                        Button { Task { await refreshAll() } } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .disabled(refreshingAll)
                         Button { showingAdd = true } label: {
                             Image(systemName: "plus")
+                        }
+                        Menu {
+                            Button { Task { await refreshAll() } } label: {
+                                Label("刷新全部源", systemImage: "arrow.clockwise")
+                            }
+                            Button { showingManage = true } label: {
+                                Label("管理源", systemImage: "list.bullet")
+                            }
+                            Button { showingPreferences = true } label: {
+                                Label("源管理偏好", systemImage: "gearshape")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
                         }
                     }
                 }
@@ -65,18 +61,408 @@ struct SourcesView: View {
                 AddSourceSheet { source in
                     Database.shared.upsertSource(source)
                     let result = await SourceService.shared.refresh(source: source)
-                    await MainActor.run { reload() }
+                    await MainActor.run { reloadSources() }
                     return result
                 }
             }
             .sheet(isPresented: $showingPreferences) {
                 SourcePreferencesView()
             }
+            .sheet(isPresented: $showingManage) {
+                SourceManageView(sources: sources, onChanged: { reloadSources() })
+            }
             .sheet(item: $editing) { source in
                 EditSourceSheet(source: source) { updated in
                     SourceService.shared.updateSource(updated)
                     let result = await SourceService.shared.refresh(source: updated, force: true)
-                    await MainActor.run { reload() }
+                    await MainActor.run { reloadSources() }
+                    return result
+                }
+            }
+            .sheet(item: $pickerVideo) { video in
+                SourcePickerSheet(video: video) { picked in
+                    pickerVideo = nil
+                    play(picked)
+                }
+            }
+            .alert("操作失败", isPresented: Binding(
+                get: { errorText != nil },
+                set: { if !$0 { errorText = nil } }
+            )) {
+                Button("好", role: .cancel) { errorText = nil }
+            } message: {
+                Text(errorText ?? "")
+            }
+            .onAppear {
+                reloadSources()
+                loadVideos()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
+                DispatchQueue.main.async {
+                    reloadSources()
+                    loadVideos()
+                }
+            }
+        }
+    }
+
+    // MARK: - 源 chips（对齐 .vh-sources-chips）
+
+    private var chipsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip(id: "all", name: "全部源", count: nil)
+                ForEach(sources) { source in
+                    chip(id: source.id, name: source.name, count: source.itemCount > 0 ? source.itemCount : nil)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func chip(id: String, name: String, count: Int?) -> some View {
+        Button {
+            guard scope != id else { return }
+            scope = id
+            loadVideos()
+        } label: {
+            HStack(spacing: 5) {
+                Text(name)
+                    .lineLimit(1)
+                if let count {
+                    Text("\(count)")
+                        .font(.system(size: 11))
+                        .foregroundColor(scope == id ? .accent : .textTertiary)
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundColor(scope == id ? .accent : .textSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(scope == id ? Color.accent.opacity(0.12) : Color.clear)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(scope == id ? Color.accent : Color.separator, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 内容区（网格 + 触底加载）
+
+    @ViewBuilder
+    private var content: some View {
+        if videos.isEmpty && loading {
+            ScrollView { SkeletonGrid() }
+        } else if videos.isEmpty {
+            EmptyStateView(icon: "antenna.radiowaves.left.and.right",
+                           title: "添加片源",
+                           subtitle: "支持采集接口（苹果CMS）、M3U/TXT 直播源、TVBox 订阅",
+                           actionTitle: "添加源") { showingAdd = true }
+        } else {
+            GeometryReader { geo in
+                ScrollView {
+                    // 计数行（对齐 .vh-sources-meta）
+                    HStack {
+                        Text("已加载 \(videos.count)\(total > 0 ? " / \(total)" : "") 条")
+                            .font(.system(size: 12))
+                            .foregroundColor(.textTertiary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
+                                       count: GridSpec.columns(for: geo.size.width)),
+                        spacing: GridSpec.gap
+                    ) {
+                        ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                            Button {
+                                handleTap(video)
+                            } label: {
+                                VideoCard(video: video)
+                            }
+                            .buttonStyle(.plain)
+                            // 无感下滑：接近底部 12 张卡时自动补下一页
+                            .onAppear {
+                                if index >= videos.count - 12 {
+                                    loadMore()
+                                }
+                            }
+                        }
+                    }
+                    .padding(GridSpec.padding)
+
+                    // 底部状态（对齐 .vh-sources-loading / .vh-sources-end）
+                    HStack {
+                        Spacer()
+                        if loadingMore {
+                            ProgressView()
+                                .padding(.trailing, 6)
+                            Text("加载更多…")
+                        } else if hasMore {
+                            Text("上滑加载更多")
+                        } else {
+                            Text("已经到底了")
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 12))
+                    .foregroundColor(.textTertiary)
+                    .padding(.vertical, 16)
+                }
+                .refreshable {
+                    await refreshCurrent()
+                }
+            }
+        }
+    }
+
+    // MARK: - 数据
+
+    private var scopedSources: [SourceItem] {
+        if scope == "all" { return sources.filter { !$0.isSubscription } }
+        return sources.filter { $0.id == scope }
+    }
+
+    private func reloadSources() {
+        sources = Database.shared.allSources()
+            .filter(\.enabled)
+            .sorted { lhs, rhs in
+                if lhs.isSubscription != rhs.isSubscription { return !lhs.isSubscription }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        total = scopedSources.reduce(0) { $0 + $1.itemCount }
+        hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+    }
+
+    private func loadVideos() {
+        loading = true
+        Task {
+            let list: [VideoFile]
+            if scope == "all" {
+                list = Database.shared.allVideos().filter(\.isSource)
+            } else {
+                list = Database.shared.sourceVideos(sourceId: scope)
+            }
+            let sorted = sortByLoadOrder(list)
+            let deduped = SourceDedupe.dedupe(sorted)
+            await MainActor.run {
+                videos = deduped
+                total = scopedSources.reduce(0) { $0 + $1.itemCount }
+                hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                loading = false
+            }
+        }
+    }
+
+    private func sortByLoadOrder(_ list: [VideoFile]) -> [VideoFile] {
+        list.sorted { lhs, rhs in
+            let n1 = lhs.sourceName ?? "", n2 = rhs.sourceName ?? ""
+            if n1 != n2 { return NaturalCompare.compare(n1, n2) < 0 }
+            let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
+            if b1 != b2 { return b1 < b2 }
+            let o1 = lhs.sourceOrder ?? 0, o2 = rhs.sourceOrder ?? 0
+            if o1 != o2 { return o1 < o2 }
+            return NaturalCompare.compare(lhs.name, rhs.name) < 0
+        }
+    }
+
+    /// 触底自动补页：当前范围内的源逐个 loadMore，抓回新条目后追加
+    private func loadMore() {
+        guard hasMore, !loadingMore else { return }
+        loadingMore = true
+        Task {
+            let targets = scopedSources.filter { SourceService.shared.hasMore(sourceId: $0.id) }
+            var fetched = 0
+            for source in targets {
+                let count = await SourceService.shared.loadMore(sourceId: source.id)
+                fetched += count
+                // 一次翻一页：有结果就停下，等下一次触底再继续
+                if count > 0 { break }
+            }
+            await MainActor.run {
+                loadingMore = false
+                hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                if fetched > 0 { loadVideos() }
+                // 源站连续空页：hasMore 已被 loadMore 内部置 false，界面自动停住
+            }
+        }
+    }
+
+    private func refreshCurrent() async {
+        let targets = scopedSources
+        guard !targets.isEmpty else { return }
+        for source in targets {
+            _ = await SourceService.shared.refresh(source: source, force: true)
+        }
+        await MainActor.run {
+            reloadSources()
+            loadVideos()
+        }
+    }
+
+    private func refreshAll() async {
+        refreshingAll = true
+        await SourceService.shared.refreshAll(force: true) { _, _ in }
+        await MainActor.run {
+            refreshingAll = false
+            reloadSources()
+            loadVideos()
+        }
+    }
+
+    // MARK: - 播放
+
+    private func handleTap(_ video: VideoFile) {
+        // 跨源合并卡：点击弹选源窗，与网页版 SourcePickerSheet 一致
+        if let variants = video.variants, variants.count > 1 {
+            pickerVideo = video
+            return
+        }
+        play(video)
+    }
+
+    private func play(_ video: VideoFile) {
+        let queue = videos
+        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
+    }
+}
+
+// MARK: - 选源弹窗（对齐 SourcePickerSheet）
+
+struct SourcePickerSheet: View {
+    let video: VideoFile
+    let onSelect: (VideoFile) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(video.variants ?? [], id: \.id) { variant in
+                        Button {
+                            onSelect(SourceDedupe.playable(from: video, variant: variant))
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(variant.sourceName)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.textPrimary)
+                                    if let remarks = variant.remarks, !remarks.isEmpty {
+                                        Text(remarks)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.textTertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if let label = variant.resolutionLabel, !label.isEmpty {
+                                    Text(label)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.textSecondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.surfaceElevated, in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.accent)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(video.name)
+                        .font(.caption)
+                } footer: {
+                    Text("同一部片有多个源可用，选择一条线路播放")
+                        .font(.caption2)
+                }
+            }
+            .navigationTitle("选择线路")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - 源管理（添加/编辑/删除/刷新入口）
+
+struct SourceManageView: View {
+    let sources: [SourceItem]
+    let onChanged: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var editing: SourceItem?
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Database.shared.allSources().sorted(by: { $0.name < $1.name })) { source in
+                    NavigationLink {
+                        SourceDetailView(source: source)
+                    } label: {
+                        SourceManageRow(source: source)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            SourceService.shared.deleteSource(id: source.id)
+                            onChanged()
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        Button {
+                            editing = source
+                        } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                        Button {
+                            Task {
+                                let result = await SourceService.shared.refresh(source: source, force: true)
+                                if !result.success {
+                                    errorText = result.error
+                                }
+                                onChanged()
+                            }
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                        }
+                        .tint(.blue)
+                    }
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            SourceService.shared.setEnabled(!source.enabled, sourceId: source.id)
+                            onChanged()
+                        } label: {
+                            Label(source.enabled ? "禁用" : "启用",
+                                  systemImage: source.enabled ? "pause.circle" : "play.circle")
+                        }
+                        .tint(source.enabled ? .orange : .green)
+                    }
+                }
+            }
+            .navigationTitle("管理源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(item: $editing) { source in
+                EditSourceSheet(source: source) { updated in
+                    SourceService.shared.updateSource(updated)
+                    let result = await SourceService.shared.refresh(source: updated, force: true)
+                    await MainActor.run { onChanged() }
                     return result
                 }
             }
@@ -88,127 +474,33 @@ struct SourcesView: View {
             } message: {
                 Text(errorText ?? "")
             }
-            .onAppear(perform: reload)
-            .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
-                DispatchQueue.main.async { reload() }
-            }
-        }
-    }
-
-    private var subscriptions: [SourceItem] {
-        sources.filter(\.isSubscription)
-    }
-
-    private var regularSources: [SourceItem] {
-        sources.filter { !$0.isSubscription }
-    }
-
-    @ViewBuilder
-    private func row(_ source: SourceItem) -> some View {
-        NavigationLink {
-            SourceDetailView(source: source)
-        } label: {
-            SourceRow(source: source, refreshing: refreshingIds.contains(source.id))
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                SourceService.shared.deleteSource(id: source.id)
-                reload()
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-            Button {
-                editing = source
-            } label: {
-                Label("编辑", systemImage: "pencil")
-            }
-            Button {
-                Task { await refreshOne(source, force: true) }
-            } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
-            }
-            .tint(.blue)
-        }
-        .swipeActions(edge: .leading) {
-            Button {
-                SourceService.shared.setEnabled(!source.enabled, sourceId: source.id)
-                reload()
-            } label: {
-                Label(source.enabled ? "禁用" : "启用", systemImage: source.enabled ? "pause.circle" : "play.circle")
-            }
-            .tint(source.enabled ? .orange : .green)
-        }
-    }
-
-    private func reload() {
-        sources = Database.shared.allSources().sorted { lhs, rhs in
-            if lhs.isSubscription != rhs.isSubscription { return lhs.isSubscription }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
-    }
-
-    private func refreshOne(_ source: SourceItem, force: Bool) async {
-        refreshingIds.insert(source.id)
-        let result = await SourceService.shared.refresh(source: source, force: force)
-        await MainActor.run {
-            refreshingIds.remove(source.id)
-            reload()
-            if !result.success { errorText = result.error ?? "刷新失败" }
-        }
-    }
-
-    private func refreshAll() async {
-        refreshingAll = true
-        progress = (0, max(1, sources.filter(\.enabled).count))
-        await SourceService.shared.refreshAll(force: true) { done, total in
-            DispatchQueue.main.async { progress = (done, total) }
-        }
-        await MainActor.run {
-            refreshingAll = false
-            progress = nil
-            reload()
         }
     }
 }
 
-// MARK: - 行
-
-struct SourceRow: View {
+struct SourceManageRow: View {
     let source: SourceItem
-    var refreshing: Bool = false
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.surfaceElevated)
-                    .frame(width: 38, height: 38)
-                Image(systemName: statusIcon)
-                    .foregroundColor(statusColor)
-                    .font(.system(size: 18, weight: .semibold))
-                if refreshing {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                }
-            }
-
+            Image(systemName: source.isSubscription ? "square.stack.3d.up.fill"
+                  : (source.type == "live" ? "dot.radiowaves.left.and.right" : "film.stack"))
+                .foregroundColor(statusColor)
+                .font(.title3)
+                .frame(width: 30)
             VStack(alignment: .leading, spacing: 3) {
                 Text(source.name)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    Text(typeLabel)
-                        .font(.caption2)
-                        .foregroundColor(.textSecondary)
+                    Text(source.isSubscription ? "订阅" : (source.type == "live" ? "直播" : "点播"))
                     Text(source.isSubscription ? "\(source.itemCount) 个子源" : "\(source.itemCount) 条")
-                        .font(.caption2)
-                        .foregroundColor(.textSecondary)
                     if source.lastUpdated > 0 {
                         Text(Formatters.date(source.lastUpdated))
-                            .font(.caption2)
-                            .foregroundColor(.textTertiary)
                     }
                 }
+                .font(.caption2)
+                .foregroundColor(.textSecondary)
                 if let err = source.lastError, source.status == "error" {
                     Text(err)
                         .font(.caption2)
@@ -216,29 +508,14 @@ struct SourceRow: View {
                         .lineLimit(2)
                 }
             }
-
             Spacer()
-
             if !source.enabled {
                 Text("已禁用")
                     .font(.caption2)
                     .foregroundColor(.textTertiary)
-            } else if source.status == "active" {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(.success)
-                    .font(.caption)
             }
         }
-        .padding(.vertical, 2)
         .opacity(source.enabled ? 1 : 0.55)
-    }
-
-    private var statusIcon: String {
-        if source.isSubscription { return "square.stack.3d.up.fill" }
-        switch source.type {
-        case "live": return "dot.radiowaves.left.and.right"
-        default: return "film.stack"
-        }
     }
 
     private var statusColor: Color {
@@ -248,14 +525,6 @@ struct SourceRow: View {
         case "refreshing": return .warning
         case "disabled": return .textTertiary
         default: return .accent
-        }
-    }
-
-    private var typeLabel: String {
-        if source.isSubscription { return "订阅" }
-        switch source.type {
-        case "live": return "直播"
-        default: return "点播"
         }
     }
 }
@@ -490,11 +759,12 @@ struct EditSourceSheet: View {
     }
 }
 
-// MARK: - 源详情
+// MARK: - 源详情（保留：单源条目列表 + 手动加载更多）
 
 struct SourceDetailView: View {
     let source: SourceItem
     @State private var currentSource: SourceItem
+    @EnvironmentObject var appState: AppState
 
     @State private var videos: [VideoFile] = []
     @State private var children: [SourceItem] = []
@@ -502,7 +772,6 @@ struct SourceDetailView: View {
     @State private var loadingMore = false
     @State private var hasMore = false
     @State private var error: String?
-    @State private var player: PlayerPresentation?
 
     init(source: SourceItem) {
         self.source = source
@@ -533,9 +802,6 @@ struct SourceDetailView: View {
         .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
             Task { await reload() }
         }
-        .fullScreenCover(item: $player) { presentation in
-            PlayerView(presentation: presentation, closeOnDisappear: true)
-        }
     }
 
     @ViewBuilder
@@ -551,7 +817,7 @@ struct SourceDetailView: View {
                         NavigationLink {
                             SourceDetailView(source: child)
                         } label: {
-                            SourceRow(source: child)
+                            SourceManageRow(source: child)
                         }
                     }
                 }
@@ -632,8 +898,7 @@ struct SourceDetailView: View {
 
     private func play(_ video: VideoFile) {
         let queue = videos
-        let presentation = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
-        player = presentation
+        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 
     private func reload() async {
@@ -703,7 +968,7 @@ struct SourceEntryRow: View {
                         .frame(width: 64, height: 40)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 } else {
-                    Image(systemName: video.isHls ? "hls" : "play.rectangle")
+                    Image(systemName: "play.rectangle")
                         .foregroundColor(.textSecondary)
                 }
             }
@@ -727,7 +992,7 @@ struct SourceEntryRow: View {
             Spacer()
         }
         .task(id: video.id) {
-            guard let raw = video.thumbnail, !raw.isEmpty else { return }
+            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return }
             if let cached = RemoteImageService.shared.cachedImage(for: raw) {
                 image = cached
             } else {

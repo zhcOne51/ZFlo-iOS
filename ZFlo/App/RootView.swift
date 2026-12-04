@@ -27,21 +27,18 @@ struct RootView: View {
             .tint(Color.accent)
 
             // 底部 mini 播放条（全屏播放器收起后继续播放）
-            if let player = appState.player {
+            if let player = appState.player, !showFullPlayer {
                 MiniPlayerHost(player: player, showFullPlayer: $showFullPlayer)
                     .padding(.bottom, 49)
                     .transition(.move(edge: .bottom))
             }
         }
-        .fullScreenCover(isPresented: $showFullPlayer) {
-            if let player = appState.player {
-                PlayerView(presentation: player, onClose: { appState.player = nil })
-            }
-        }
-        .onChange(of: appState.player?.id) { _ in
-            if appState.player != nil {
-                showFullPlayer = true
-            }
+        // 用 item 驱动：切到下一集（appState.player 不变）不会把播放器顶掉重开；
+        // 新起一次播放（player 变为新实例）才自动展开全屏。
+        .fullScreenCover(item: $appState.player, onDismiss: {
+            showFullPlayer = false
+        }) { player in
+            PlayerView(presentation: player, onClose: { appState.player = nil })
         }
         .preferredColorScheme(.dark)
     }
@@ -56,7 +53,15 @@ struct MiniPlayerHost: View {
         if player.isMiniVisible {
             MiniPlayerBar(
                 player: player,
-                onOpen: { showFullPlayer = true },
+                onOpen: {
+                    // 重新展开同一个会话：驱动 fullScreenCover(item:) 再次上屏，
+                    // startPlayback 里 hasStarted 已就位，不会重新起播。
+                    let current = appState.player
+                    appState.player = nil
+                    DispatchQueue.main.async {
+                        appState.player = current
+                    }
+                },
                 onClose: {
                     player.close()
                     appState.player = nil

@@ -11,7 +11,7 @@ struct ZFloApp: App {
             RootView()
                 .environmentObject(appState)
                 .preferredColorScheme(.dark)
-                .tint(Color(hex: 0x5AC8FA))
+                .tint(Color.accent)
         }
     }
 }
