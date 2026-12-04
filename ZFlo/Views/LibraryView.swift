@@ -16,6 +16,8 @@ struct LibraryView: View {
     @State private var showingFolderImport = false
     @State private var showingSearch = false
     @State private var errorText: String?
+    @State private var allLoadingMore = false
+    @State private var allHasMore = false
 
     enum LibrarySegment: String, CaseIterable {
         case recent = "最近"
@@ -108,6 +110,9 @@ struct LibraryView: View {
             // 后台源刷新只重读视频表，不重复全库扫描
             DispatchQueue.main.async {
                 videos = Database.shared.allVideos()
+                allHasMore = Database.shared.allSources()
+                    .filter { $0.enabled && !$0.isSubscription }
+                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
             }
         }
     }
@@ -183,18 +188,91 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - 全部（本地 + 片源混排网格）
+    // MARK: - 全部（本地 + 片源混排网格，源视频不排序连续追加 + 触底自动加载）
 
     @ViewBuilder
     private var allPage: some View {
         if displayVideos.isEmpty {
-            EmptyStateView(icon: "film.stack",
-                           title: "媒体库是空的",
-                           subtitle: "从 Files 导入视频，或添加文件夹",
-                           actionTitle: "导入视频") { showingImport = true }
+            if allLoadingMore {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在加载…").font(.system(size: 13)).foregroundColor(.textTertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                EmptyStateView(icon: "film.stack",
+                               title: "媒体库是空的",
+                               subtitle: "从 Files 导入视频，或添加文件夹",
+                               actionTitle: "导入视频") { showingImport = true }
+            }
         } else {
-            VideoGrid(videos: displayVideos, onPlay: play)
+            GeometryReader { geo in
+                ScrollView {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
+                                       count: GridSpec.columns(for: geo.size.width)),
+                        spacing: GridSpec.gap
+                    ) {
+                        ForEach(Array(displayVideos.enumerated()), id: \.element.id) { index, video in
+                            Button { play(video) } label: {
+                                VideoCard(video: video)
+                            }
+                            .buttonStyle(.plain)
+                            // 无感下滑：接近底部 12 张卡时自动补下一页
+                            .onAppear {
+                                if index >= displayVideos.count - 12 {
+                                    loadMoreSources()
+                                }
+                            }
+                        }
+                    }
+                    .padding(GridSpec.padding)
+
+                    // 底部加载状态：正在加载转圈 / 上滑加载更多 / 已经到底了
+                    HStack {
+                        Spacer()
+                        if allLoadingMore {
+                            ProgressView().padding(.trailing, 6)
+                            Text("正在加载…")
+                        } else if allHasMore {
+                            Text("上滑加载更多")
+                        } else {
+                            Text("已经到底了")
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 12))
+                    .foregroundColor(.textTertiary)
+                    .padding(.vertical, 16)
+                }
                 .refreshable { await refreshLibrary() }
+            }
+        }
+    }
+
+    private func loadMoreSources() {
+        guard allHasMore, !allLoadingMore else { return }
+        allLoadingMore = true
+        Task {
+            let targets = Database.shared.allSources()
+                .filter { $0.enabled && !$0.isSubscription }
+                .filter { SourceService.shared.hasMore(sourceId: $0.id) }
+            var fetched = 0
+            for source in targets {
+                let count = await SourceService.shared.loadMore(sourceId: source.id)
+                fetched += count
+                if count > 0 { break }
+            }
+            await MainActor.run {
+                allLoadingMore = false
+                allHasMore = Database.shared.allSources()
+                    .filter { $0.enabled && !$0.isSubscription }
+                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                if fetched > 0 {
+                    // 只追加新抓到的条目：不重读全表、不重排，滚动位置不动
+                    videos = Database.shared.allVideos()
+                }
+            }
         }
     }
 
@@ -311,14 +389,12 @@ struct LibraryView: View {
     }
 
     private var sourceVideos: [VideoFile] {
+        // 源视频不排序：按全局追加序号（抓回先后）连续追加，新抓的在最底部。
+        // 跨源去重保留首次出现位置，后续追加只影响尾部。
         let list = videos.filter(\.isSource).sorted { lhs, rhs in
-            let n1 = lhs.sourceName ?? "", n2 = rhs.sourceName ?? ""
-            if n1 != n2 { return NaturalCompare.compare(n1, n2) < 0 }
             let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
             if b1 != b2 { return b1 < b2 }
-            let o1 = lhs.sourceOrder ?? 0, o2 = rhs.sourceOrder ?? 0
-            if o1 != o2 { return o1 < o2 }
-            return NaturalCompare.compare(lhs.name, rhs.name) < 0
+            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
         }
         return SourceDedupe.dedupe(list)
     }
@@ -358,6 +434,9 @@ struct LibraryView: View {
                 self.videos = all
                 self.folderRoots = folders
                 self.loading = false
+                self.allHasMore = Database.shared.allSources()
+                    .filter { $0.enabled && !$0.isSubscription }
+                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
             }
         }
     }
@@ -369,6 +448,9 @@ struct LibraryView: View {
                 let all = Database.shared.allVideos()
                 DispatchQueue.main.async {
                     self.videos = all
+                    self.allHasMore = Database.shared.allSources()
+                        .filter { $0.enabled && !$0.isSubscription }
+                        .contains { SourceService.shared.hasMore(sourceId: $0.id) }
                     continuation.resume()
                 }
             }
@@ -473,13 +555,18 @@ struct ContinueCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .bottom) {
                     Color.surfaceElevated
-                    if let thumb {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        Image(systemName: "film")
-                            .foregroundColor(.textTertiary.opacity(0.5))
+                    GeometryReader { geo in
+                        if let thumb {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        } else {
+                            Image(systemName: "film")
+                                .foregroundColor(.textTertiary.opacity(0.5))
+                                .frame(width: geo.size.width, height: geo.size.height)
+                        }
                     }
                     if let pct = progressPct {
                         GeometryReader { geo in

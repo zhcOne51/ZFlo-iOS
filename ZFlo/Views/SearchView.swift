@@ -3,6 +3,7 @@ import UIKit
 
 /// 搜索视图：照抄手机网页版 SearchView.jsx
 /// 胶囊搜索框（放大镜/清除/搜索按钮）→ 历史/建议面板 ↔ 结果层（全部/仅本地/仅片源 分段）
+/// 搜索 = 本地库 + 所有启用源的在线搜索（wd 参数），边到边追加，与电脑版一致。
 struct SearchView: View {
     let videos: [VideoFile]
     @Environment(\.dismiss) private var dismiss
@@ -10,12 +11,16 @@ struct SearchView: View {
 
     @State private var query = ""
     @State private var submitted = false
-    @State private var searching = false
-    @State private var results: [VideoFile] = []
+    @State private var localResults: [VideoFile] = []
+    @State private var onlineResults: [VideoFile] = []
+    @State private var onlineLoading = false
     @State private var history: [String] = []
     @State private var suggestions: [SuggestItem] = []
     @State private var viewMode: SearchMode = .all
     @State private var suggestTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
+    /// 搜索批次号：新搜索发起后，旧批次迟到的结果直接丢弃
+    @State private var searchSeq = 0
 
     enum SearchMode: String, CaseIterable {
         case all = "全部"
@@ -60,7 +65,7 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - 搜索框（对齐 .vh-search-field：40 高胶囊、accent 描边聚焦、清除/搜索按钮）
+    // MARK: - 搜索框（对齐 .vh-search-field）
 
     private var searchField: some View {
         HStack(spacing: 8) {
@@ -76,7 +81,6 @@ struct SearchView: View {
                 .onChange(of: query) { _ in onQueryChange() }
                 .onSubmit { runSearch() }
 
-            // 清除按钮固定占位，出现/消失不推动输入文字
             Button {
                 clearQuery()
             } label: {
@@ -103,16 +107,6 @@ struct SearchView: View {
         .padding(.trailing, 4)
         .frame(height: 40)
         .background(Color.surfaceElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(alignment: .bottom) {
-            // 搜索中：底部 2px accent 进度线
-            if searching {
-                ProgressView()
-                    .scaleEffect(x: 1, y: 0.4)
-                    .tint(.accent)
-                    .padding(.horizontal, 14)
-                    .offset(y: 4)
-            }
-        }
     }
 
     // MARK: - 面板层（历史 / 建议）
@@ -123,7 +117,7 @@ struct SearchView: View {
             if history.isEmpty {
                 EmptyStateView(icon: "magnifyingglass",
                                title: "输入关键词搜索视频",
-                               subtitle: "支持拼音首字母、模糊匹配；本地与片源一起搜")
+                               subtitle: "本地库 + 所有片源一起搜；支持拼音首字母")
             } else {
                 historyList
             }
@@ -219,11 +213,10 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - 结果层（分段 + 计数 + 混排网格）
+    // MARK: - 结果层（分段 + 计数 + 混排网格 + 片源搜索中）
 
     private var resultsPane: some View {
         VStack(spacing: 0) {
-            // 视图模式分段（对齐 .vh-smode）
             Picker("", selection: $viewMode) {
                 ForEach(SearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -231,20 +224,38 @@ struct SearchView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            // 计数行（对齐 .vh-sources-meta）
+            // 计数行（对齐 .vh-sources-meta：共 N 条 + 片源搜索中…）
             HStack(spacing: 8) {
                 Text("共 \(filteredResults.count) 条")
                     .font(.system(size: 12))
                     .foregroundColor(.textTertiary)
+                if onlineLoading && viewMode != .local {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.6)
+                        Text("片源搜索中…")
+                            .font(.system(size: 12))
+                            .foregroundColor(.accent)
+                    }
+                }
                 Spacer()
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
 
             if filteredResults.isEmpty {
-                EmptyStateView(icon: "doc.text.magnifyingglass",
-                               title: "未找到匹配视频",
-                               subtitle: "换个关键词试试")
+                if onlineLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("搜索中…")
+                            .font(.system(size: 13))
+                            .foregroundColor(.textTertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    EmptyStateView(icon: "doc.text.magnifyingglass",
+                                   title: "未找到匹配视频",
+                                   subtitle: "换个关键词试试")
+                }
             } else {
                 VideoGrid(videos: filteredResults, onPlay: play, highlight: query)
             }
@@ -253,9 +264,15 @@ struct SearchView: View {
 
     private var filteredResults: [VideoFile] {
         switch viewMode {
-        case .all: return results
-        case .local: return results.filter { !$0.isSource }
-        case .source: return results.filter(\.isSource)
+        case .all:
+            // 本地 + 跨源去重后的片源（本地已加载的源结果也参与合并）
+            let localSources = localResults.filter(\.isSource)
+            let merged = SourceDedupe.dedupe(localSources + onlineResults)
+            return localResults.filter { !$0.isSource } + merged
+        case .local:
+            return localResults.filter { !$0.isSource }
+        case .source:
+            return SourceDedupe.dedupe(localResults.filter(\.isSource) + onlineResults)
         }
     }
 
@@ -264,12 +281,14 @@ struct SearchView: View {
     private func onQueryChange() {
         submitted = false
         suggestTask?.cancel()
+        searchTask?.cancel()
+        onlineLoading = false
+        onlineResults = []
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else {
             suggestions = []
             return
         }
-        // 250ms 防抖，与网页版一致
         suggestTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled else { return }
@@ -286,7 +305,6 @@ struct SearchView: View {
             seen.insert(v.name)
             items.append(SuggestItem(text: v.name, type: .filename))
         }
-        // 文件夹建议
         var folders = Set<String>()
         for v in videos where !v.isSource {
             let folder = (v.folderPath as NSString).lastPathComponent
@@ -296,7 +314,6 @@ struct SearchView: View {
                 items.append(SuggestItem(text: folder, type: .folder))
             }
         }
-        // 标签建议
         for tag in tags where Pinyin.fuzzyMatch(text: tag.name, query: q) {
             items.append(SuggestItem(text: tag.name, type: .tag))
         }
@@ -307,21 +324,51 @@ struct SearchView: View {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
         suggestTask?.cancel()
+        searchTask?.cancel()
         suggestions = []
-        searching = true
         submitted = true
+        onlineResults = []
         Database.shared.addSearchHistory(q)
         history = Database.shared.searchHistory()
         dismissKeyboard()
-        Task {
+
+        searchSeq += 1
+        let seq = searchSeq
+        onlineLoading = true
+
+        searchTask = Task {
+            // 1) 本地库（含已加载的源视频）立即出结果
             let tags = Database.shared.allTags()
             let found = VideoLibraryService.shared.search(query: q, videos: videos, tags: tags)
-            // 片源结果按桌面端同一套规则跨源去重
-            let local = found.filter { !$0.isSource }
-            let source = SourceDedupe.dedupe(found.filter(\.isSource))
             await MainActor.run {
-                results = local + source
-                searching = false
+                guard seq == searchSeq else { return }
+                localResults = found
+            }
+
+            // 2) 所有启用源在线搜索：并发发起，每个源回来就追加（流式）
+            let sources = Database.shared.allSources().filter { $0.enabled && !$0.isSubscription }
+            await withTaskGroup(of: [VideoFile].self) { group in
+                for source in sources {
+                    group.addTask {
+                        await SourceService.shared.search(source: source, query: q)
+                    }
+                }
+                for await entries in group {
+                    if Task.isCancelled { break }
+                    await MainActor.run {
+                        guard seq == searchSeq else { return }
+                        // 按 id 去重追加，新结果直接出现在网格尾部
+                        let known = Set(onlineResults.map(\.id))
+                        let fresh = entries.filter { !known.contains($0.id) }
+                        if !fresh.isEmpty {
+                            onlineResults.append(contentsOf: fresh)
+                        }
+                    }
+                }
+            }
+            await MainActor.run {
+                guard seq == searchSeq else { return }
+                onlineLoading = false
             }
         }
     }
@@ -329,9 +376,12 @@ struct SearchView: View {
     private func clearQuery() {
         query = ""
         submitted = false
-        results = []
+        localResults = []
+        onlineResults = []
+        onlineLoading = false
         suggestions = []
         suggestTask?.cancel()
+        searchTask?.cancel()
     }
 
     private func play(_ video: VideoFile) {

@@ -12,12 +12,26 @@ final class PlayerPresentation: ObservableObject, Identifiable {
     @Published var progress: Double = 0
     @Published var isPlaying = false
     @Published var isMiniVisible = false
+    /// 画面比例：auto / 16:9 / 4:3 / fill（工具面板切换）
+    @Published var aspectMode: String = "auto"
 
     private var cancellables = Set<AnyCancellable>()
     private var queueIndex: Int
     private var securityAccess: PlaybackAccess?
     private var watchStart: Date?
     private var hasStarted = false
+    /// seek 后 0.35s 内用本地时间，屏蔽 VLC 回读的旧位置，进度条/时间不闪回
+    private var seekOverride: (time: Double, until: Date)?
+
+    /// UI 显示用时间：seek 后立即跟手，不被 VLC 0.5s 回读覆盖
+    var displayTime: Double {
+        if let override = seekOverride, Date() < override.until {
+            return override.time
+        }
+        return engine.currentTime
+    }
+
+    var currentQueueIndex: Int { queueIndex }
 
     init(video: VideoFile, queue: [VideoFile]) {
         self.video = video
@@ -36,8 +50,18 @@ final class PlayerPresentation: ObservableObject, Identifiable {
 
         // 让 PlayerView / RootView 能收到 engine 内部状态变化
         engine.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .sink { [weak self] _ in
+                // seek 瞬间 engine.currentTime 已被改成目标值，但 VLC 回读的旧位置
+                // 可能在下一次 tick 又把它刷回去——用 seekOverride 顶住这个窗口
+                self?.objectWillChange.send()
+            }
             .store(in: &cancellables)
+
+        engine.onSeek = { [weak self] target in
+            guard let self else { return }
+            self.seekOverride = (time: target, until: Date().addingTimeInterval(0.35))
+            self.objectWillChange.send()
+        }
 
         engine.$currentTime
             .combineLatest(engine.$duration)
@@ -108,6 +132,13 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         hasStarted = true
         play(queue[queueIndex], fromStart: true)
         updateNowPlaying()
+    }
+
+    /// 播放列表里点某一集直接切换
+    func playAt(index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        queueIndex = index
+        playCurrent()
     }
 
     private func play(_ item: VideoFile, fromStart: Bool) {

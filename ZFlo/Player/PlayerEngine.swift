@@ -33,6 +33,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     var onEnded: (() -> Void)?
     /// 进度保存回调（由 PlayerPresentation 注入）
     var onProgress: ((Double, Double) -> Void)?
+    /// seek 发起回调：UI 立即跟手，防止 VLC 0.5s tick 把进度条刷回旧位置
+    var onSeek: ((Double) -> Void)?
 
     override init() {
         super.init()
@@ -70,10 +72,13 @@ final class PlayerEngine: NSObject, ObservableObject {
         let media = VLCMedia(url: url)
         // VLCKit 的媒体选项必须带前导冒号，否则会被当成 MRL 附加项而不是 libvlc 选项
         media.addOption(":avcodec-hw=videotoolbox")
-        media.addOption(":network-caching=1500")
-        media.addOption(":live-caching=1500")
+        // 源视频控制延迟主要来自 1.5s 的网络缓冲：降到 600ms，兼顾流畅与跟手
+        let isNetwork = url.scheme?.hasPrefix("http") == true || url.scheme?.hasPrefix("rtmp") == true
+        media.addOption(":network-caching=\(isNetwork ? 600 : 300)")
+        media.addOption(":live-caching=600")
         media.addOption(":rtsp-timeout=10000")
         media.addOption(":http-reconnect=true")
+        media.addOption(":adaptive-logic=highest")
         if let referer, !referer.isEmpty {
             media.addOption(":http-referrer=\(referer)")
         }
@@ -136,6 +141,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             mediaPlayer.time = VLCTime(int: Int32(target * 1000))
         }
         currentTime = target
+        onSeek?(target)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.isSeeking = false
         }

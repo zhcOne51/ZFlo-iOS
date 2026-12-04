@@ -401,7 +401,7 @@ final class SourceService {
                 if !detailEntries.isEmpty { entries = detailEntries }
             }
 
-            // 空结果不能算成功：保留旧条目/旧计数，明确报错（对齐桌面 P0-2）
+            let saved = saveEntries(entries, sourceId: source.id, replace: true)
             guard !entries.isEmpty else {
                 updated.status = "error"
                 updated.lastError = "未解析到任何条目（源可能返回空内容、防护页或接口结构已变更）"
@@ -411,8 +411,7 @@ final class SourceService {
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
 
-            stampLoadOrder(&entries, batch: 0)
-            let saved = Database.shared.replaceVideos(ofSource: source.id, with: entries)
+            let saved = saveEntries(entries, sourceId: source.id, replace: true)
             guard saved else {
                 updated.status = "error"
                 updated.lastError = "条目写入数据库失败"
@@ -605,12 +604,37 @@ final class SourceService {
         return number
     }
 
-    private func stampLoadOrder(_ entries: inout [VideoFile], batch: Int) {
+    /// 全局追加序号：源视频按「抓回来的先后」连续追加到列表底部，不做任何重排。
+    /// 同一批内部保持源站返回的顺序。
+    private static var appendCounter: Int = {
+        UserDefaults.standard.integer(forKey: "zflo.sourceAppendCounter")
+    }()
+    private let appendLock = NSLock()
+
+    private func nextAppendBase() -> Int {
+        appendLock.lock()
+        defer { appendLock.unlock() }
+        let base = Self.appendCounter
+        Self.appendCounter += 10000
+        UserDefaults.standard.set(Self.appendCounter, forKey: "zflo.sourceAppendCounter")
+        return base
+    }
+
+    /// 保存源条目并打上连续追加序号（batch=追加批次，order=批内顺序）
+    @discardableResult
+    private func saveEntries(_ entries: [VideoFile], sourceId: String, replace: Bool) -> Bool {
+        let base = nextAppendBase()
+        var stamped: [VideoFile] = []
         for (i, var entry) in entries.enumerated() {
-            entry.sourceBatch = batch
-            entry.sourceOrder = i
-            entries[i] = entry
+            entry.sourceBatch = base / 10000
+            entry.sourceOrder = base % 10000 + i
+            stamped.append(entry)
         }
+        if replace {
+            return Database.shared.replaceVideos(ofSource: sourceId, with: stamped)
+        }
+        Database.shared.upsertVideos(stamped)
+        return true
     }
 
     // MARK: - 翻页加载（对齐 loadMoreSourceEntries）
@@ -648,8 +672,7 @@ final class SourceService {
             let fresh = entries.filter { !existingIds.contains($0.id) }
 
             if !entries.isEmpty {
-                stampLoadOrder(&entries, batch: cursor.nextPage - 1)
-                Database.shared.upsertVideos(entries)
+                _ = saveEntries(entries, sourceId: sourceId, replace: false)
             }
 
             cursor.nextPage += 1
@@ -693,6 +716,56 @@ final class SourceService {
             return SourceParser.isCollectorUrl(source.url) && !source.isSubscription
         }
         return !cursor.exhausted
+    }
+
+    // MARK: - 跨源在线搜索（对齐桌面端跨源搜索：wd 参数 + 流式追加）
+
+    /// 单个源按关键词搜索。采集接口 `?ac=detail&wd=关键词` 直接返回匹配条目，
+    /// 不需要先把整个源翻完——与电脑版一致。
+    func search(source: SourceItem, query: String) async -> [VideoFile] {
+        guard !source.isSubscription else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 采集接口：走 wd 参数在线搜索
+        if SourceParser.isCollectorUrl(source.url) {
+            guard var components = URLComponents(string: source.url) else { return [] }
+            var items = components.queryItems ?? []
+            items.removeAll { ["ac", "at", "wd", "pg"].contains($0.name.lowercased()) }
+            items.append(URLQueryItem(name: "ac", value: "detail"))
+            items.append(URLQueryItem(name: "at", value: "json"))
+            items.append(URLQueryItem(name: "wd", value: trimmed))
+            components.queryItems = items
+            guard let requestUrl = components.url?.absoluteString else { return [] }
+            guard let body = try? await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout),
+                  let json = SourceParser.jsonObject(from: body) else { return [] }
+            let entries = SourceParser.parseVodJsonObject(json, source: source)
+            if !entries.isEmpty { return entries }
+            // 部分源 ac=detail 不支持 wd，回退 videolist
+            return await searchWithAc(source: source, query: trimmed, ac: "videolist")
+        }
+
+        // M3U/TXT 直播源：抓回全文按名字过滤
+        if let body = try? await http.text(url: source.url, headers: source.headers, timeout: Self.requestTimeout) {
+            let protocolType = SourceParser.detectProtocol(url: source.url, explicit: source.protocolType)
+            let entries = SourceParser.parseSourceContent(text: body, source: source, protocolType: protocolType)
+            return entries.filter { Pinyin.fuzzyMatch(text: $0.name, query: trimmed) }
+        }
+        return []
+    }
+
+    private func searchWithAc(source: SourceItem, query: String, ac: String) async -> [VideoFile] {
+        guard var components = URLComponents(string: source.url) else { return [] }
+        var items = components.queryItems ?? []
+        items.removeAll { ["ac", "at", "wd", "pg"].contains($0.name.lowercased()) }
+        items.append(URLQueryItem(name: "ac", value: ac))
+        items.append(URLQueryItem(name: "at", value: "json"))
+        items.append(URLQueryItem(name: "wd", value: query))
+        components.queryItems = items
+        guard let requestUrl = components.url?.absoluteString else { return [] }
+        guard let body = try? await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout),
+              let json = SourceParser.jsonObject(from: body) else { return [] }
+        return SourceParser.parseVodJsonObject(json, source: source)
     }
 
     // MARK: - 删除 / 编辑 / 批量刷新

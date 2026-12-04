@@ -262,14 +262,11 @@ struct SourcesView: View {
     }
 
     private func sortByLoadOrder(_ list: [VideoFile]) -> [VideoFile] {
+        // 源视频不排序：按全局追加序号连续追加，新抓的在最底部
         list.sorted { lhs, rhs in
-            let n1 = lhs.sourceName ?? "", n2 = rhs.sourceName ?? ""
-            if n1 != n2 { return NaturalCompare.compare(n1, n2) < 0 }
             let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
             if b1 != b2 { return b1 < b2 }
-            let o1 = lhs.sourceOrder ?? 0, o2 = rhs.sourceOrder ?? 0
-            if o1 != o2 { return o1 < o2 }
-            return NaturalCompare.compare(lhs.name, rhs.name) < 0
+            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
         }
     }
 
@@ -919,9 +916,7 @@ struct SourceDetailView: View {
         let list = Database.shared.sourceVideos(sourceId: currentSource.id).sorted { lhs, rhs in
             let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
             if b1 != b2 { return b1 < b2 }
-            let o1 = lhs.sourceOrder ?? 0, o2 = rhs.sourceOrder ?? 0
-            if o1 != o2 { return o1 < o2 }
-            return NaturalCompare.compare(lhs.name, rhs.name) < 0
+            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
         }
         await MainActor.run {
             videos = list

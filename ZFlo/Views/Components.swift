@@ -72,15 +72,22 @@ struct VideoCard: View {
             ZStack(alignment: .bottomTrailing) {
                 Color.surfaceElevated
 
-                if let thumb {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    // 占位：无封面/加载失败时显示居中胶片图标（对齐 .ph-icon）
-                    Image(systemName: "film")
-                        .font(.system(size: 30))
-                        .foregroundColor(.textTertiary.opacity(0.5))
+                GeometryReader { geo in
+                    if let thumb {
+                        // 必须显式给定容器尺寸再裁剪：只写 aspectRatio(.fill) 而不设 frame，
+                        // 图片会按自身比例撑出容器，相邻卡片互相重叠
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                    } else {
+                        // 占位：无封面/加载失败时显示居中胶片图标（对齐 .ph-icon）
+                        Image(systemName: "film")
+                            .font(.system(size: 30))
+                            .foregroundColor(.textTertiary.opacity(0.5))
+                            .frame(width: geo.size.width, height: geo.size.height)
+                    }
                 }
 
                 // 跨源合并角标（左上）：variants > 1 时显示「N 源」
