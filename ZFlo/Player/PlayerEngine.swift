@@ -159,6 +159,30 @@ final class PlayerEngine: NSObject, ObservableObject {
         mediaPlayer.rate = rate
     }
 
+    /// 画面比例：auto=原始比例自适应；16:9/4:3 强制宽高比；fill=裁剪填满。
+    /// MobileVLCKit 的 videoAspectRatio / videoCropGeometry 是 C 字符串（strdup 后由 VLC 释放）。
+    func setAspectMode(_ mode: String) {
+        switch mode {
+        case "16:9":
+            mediaPlayer.videoAspectRatio = strdup("16:9")
+            mediaPlayer.videoCropGeometry = nil
+            mediaPlayer.scaleFactor = 1
+        case "4:3":
+            mediaPlayer.videoAspectRatio = strdup("4:3")
+            mediaPlayer.videoCropGeometry = nil
+            mediaPlayer.scaleFactor = 1
+        case "fill":
+            // scaleFactor=0：VLC 以原始像素铺满 drawable，超出部分裁掉，等效 CSS cover
+            mediaPlayer.videoAspectRatio = nil
+            mediaPlayer.videoCropGeometry = nil
+            mediaPlayer.scaleFactor = 0
+        default:
+            mediaPlayer.videoAspectRatio = nil
+            mediaPlayer.videoCropGeometry = nil
+            mediaPlayer.scaleFactor = 1
+        }
+    }
+
     func setAudioTrack(index: Int) {
         mediaPlayer.currentAudioTrackIndex = Int32(index)
         currentAudioIndex = index

@@ -156,6 +156,9 @@ struct PlayerView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
             }
         }
+        .onChange(of: presentation.aspectMode) { _, mode in
+            presentation.engine.setAspectMode(mode)
+        }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             if closeOnDisappear {
