@@ -44,12 +44,13 @@ struct LibraryView: View {
                     .pickerStyle(.segmented)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
 
                 content
             }
             .background(Color.background.ignoresSafeArea())
-            .navigationTitle("ZFlo Player")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
@@ -122,15 +123,17 @@ struct LibraryView: View {
         if loading {
             ScrollView { SkeletonGrid() }
         } else {
-            switch segment {
-            case .recent:
-                recentPage
-            case .all:
-                allPage
-            case .folders:
-                folderList
-            case .sources:
-                sourcePage
+            // 四个子页全部常驻，用 opacity 切换：切换 tab 不销毁 ScrollView，
+            // 滚动位置/已加载内容都保留（切走再切回来还是原来的画面）
+            ZStack {
+                recentPage.opacity(segment == .recent ? 1 : 0)
+                    .allowsHitTesting(segment == .recent)
+                allPage.opacity(segment == .all ? 1 : 0)
+                    .allowsHitTesting(segment == .all)
+                folderList.opacity(segment == .folders ? 1 : 0)
+                    .allowsHitTesting(segment == .folders)
+                sourcePage.opacity(segment == .sources ? 1 : 0)
+                    .allowsHitTesting(segment == .sources)
             }
         }
     }
@@ -276,20 +279,65 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - 片源（并入媒体库的源视频）
+    // MARK: - 片源（并入媒体库的源视频，触底自动加载与全部页一致）
 
     @ViewBuilder
     private var sourcePage: some View {
         if sourceVideos.isEmpty {
-            EmptyStateView(icon: "antenna.radiowaves.left.and.right",
-                           title: "还没有片源视频",
-                           subtitle: "去「片源」页添加订阅源或采集接口，刷新后源视频会出现在这里",
-                           actionTitle: "去添加") {
-                appState.currentTab = .sources
+            if allLoadingMore {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在加载…").font(.system(size: 13)).foregroundColor(.textTertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                EmptyStateView(icon: "antenna.radiowaves.left.and.right",
+                               title: "还没有片源视频",
+                               subtitle: "去「片源」页添加订阅源或采集接口，刷新后源视频会出现在这里",
+                               actionTitle: "去添加") {
+                    appState.currentTab = .sources
+                }
             }
         } else {
-            VideoGrid(videos: sourceVideos, onPlay: play)
+            GeometryReader { geo in
+                ScrollView {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
+                                       count: GridSpec.columns(for: geo.size.width)),
+                        spacing: GridSpec.gap
+                    ) {
+                        ForEach(Array(sourceVideos.enumerated()), id: \.element.id) { index, video in
+                            Button { play(video) } label: {
+                                VideoCard(video: video)
+                            }
+                            .buttonStyle(.plain)
+                            .onAppear {
+                                if index >= sourceVideos.count - 12 {
+                                    loadMoreSources()
+                                }
+                            }
+                        }
+                    }
+                    .padding(GridSpec.padding)
+
+                    HStack {
+                        Spacer()
+                        if allLoadingMore {
+                            ProgressView().padding(.trailing, 6)
+                            Text("正在加载…")
+                        } else if allHasMore {
+                            Text("上滑加载更多")
+                        } else {
+                            Text("已经到底了")
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 12))
+                    .foregroundColor(.textTertiary)
+                    .padding(.vertical, 16)
+                }
                 .refreshable { await refreshLibrary() }
+            }
         }
     }
 

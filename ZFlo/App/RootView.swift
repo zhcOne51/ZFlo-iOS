@@ -6,6 +6,7 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            // 各 tab 用独立的 NavigationStack 常驻，切换不销毁视图 → 滚动位置自然保留
             TabView(selection: $appState.currentTab) {
                 LibraryView()
                     .tabItem { Label("媒体库", systemImage: "play.rectangle.on.rectangle") }
@@ -25,15 +26,11 @@ struct RootView: View {
             }
             .tint(Color.accent)
 
-            // 底部 mini 播放条：全屏收起后继续播放。
-            // 显示与否完全由 presentation 自己驱动（startPlayback 置 isMiniVisible、
-            // PlayerView 收起时置 miniMode），不再用 showFullPlayer 之类的中间态判断，
-            // 否则下拉手势收起时 mini 条会被提前顶掉。
+            // 底部 mini 播放条（液态玻璃胶囊）：封面 + 名称 + 进度 + 播放键
             if let player = appState.player, player.isMiniVisible {
                 MiniPlayerBar(
                     player: player,
                     onOpen: {
-                        // 重新展开同一个会话：hasStarted 已就位，不会重新起播
                         let current = appState.player
                         appState.player = nil
                         DispatchQueue.main.async {
@@ -45,12 +42,11 @@ struct RootView: View {
                         appState.player = nil
                     }
                 )
-                .padding(.bottom, 49)
-                .transition(.move(edge: .bottom))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 54)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        // 用 item 驱动：切到下一集（appState.player 不变）不会把播放器顶掉重开；
-        // 新起一次播放（player 变为新实例）才自动展开全屏。
         .fullScreenCover(item: $appState.player) { player in
             PlayerView(presentation: player, onClose: { appState.player = nil })
         }
@@ -62,46 +58,92 @@ struct MiniPlayerBar: View {
     @ObservedObject var player: PlayerPresentation
     var onOpen: () -> Void = {}
     var onClose: () -> Void = {}
+    @State private var cover: UIImage?
 
     var body: some View {
         HStack(spacing: 12) {
+            // 左侧：当前视频封面
             Button(action: onOpen) {
-                HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.accent.opacity(0.35))
-                        .frame(width: 34, height: 46)
-                        .overlay(Image(systemName: "play.fill").font(.caption))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(player.title)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .foregroundColor(.textPrimary)
-                        ProgressView(value: player.progress)
-                            .tint(Color.accent)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.surfaceElevated)
+                    if let cover {
+                        Image(uiImage: cover)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Image(systemName: "film")
+                            .font(.system(size: 16))
+                            .foregroundColor(.textTertiary)
                     }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            // 中间：名称 + 进度条
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(player.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .foregroundColor(.textPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.2))
+                            Capsule().fill(Color.accent)
+                                .frame(width: geo.size.width * player.progress)
+                        }
+                    }
+                    .frame(height: 3)
                 }
             }
             .buttonStyle(.plain)
 
+            // 右侧：播放/暂停
             Button {
                 player.toggle()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title3)
+                    .font(.system(size: 18))
+                    .foregroundColor(.textPrimary)
+                    .frame(width: 32, height: 32)
             }
             .buttonStyle(.plain)
 
+            // 关闭
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.textSecondary)
-                    .padding(6)
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
         .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .task(id: player.video.id) { await loadCover() }
+    }
+
+    private func loadCover() async {
+        let video = player.video
+        if video.isSource {
+            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return }
+            cover = await RemoteImageService.shared.image(for: raw, referer: video.referer)
+        } else if let cached = ThumbnailService.shared.thumbURL(for: video) {
+            cover = UIImage(contentsOfFile: cached.path)
+        } else {
+            await withCheckedContinuation { continuation in
+                _ = ThumbnailService.shared.thumbnail(for: video) { url in
+                    DispatchQueue.main.async {
+                        if let url { cover = UIImage(contentsOfFile: url.path) }
+                        continuation.resume()
+                    }
+                }
+            }
+        }
     }
 }

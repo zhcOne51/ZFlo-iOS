@@ -59,16 +59,16 @@ struct PlayerView: View {
                 .gesture(dragGesture)
                 .allowsHitTesting(true)
 
-            // 暂停时的居中播放按钮（对齐 .vh-center-play）
+            // 暂停时的居中播放按钮（液态玻璃圆形）
             if !presentation.isPlaying && !presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
                 Button {
                     presentation.toggle()
                 } label: {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 30))
+                        .font(.system(size: 28))
                         .foregroundColor(.white)
-                        .frame(width: 64, height: 64)
-                        .background(Color.black.opacity(0.35), in: Circle())
+                        .frame(width: 68, height: 68)
+                        .glassEffect(.regular.interactive(), in: .circle)
                 }
             }
 
@@ -173,37 +173,41 @@ struct PlayerView: View {
         HStack(spacing: 4) {
             Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: .circle)
             }
             Text(presentation.title)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
             Button {
                 if let img = presentation.engine.snapshot() {
                     UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
                 }
             } label: {
                 Image(systemName: "camera")
-                    .font(.system(size: 18))
+                    .font(.system(size: 16))
                     .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: .circle)
             }
             Button { closePlayer() } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 18))
+                    .font(.system(size: 16))
                     .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: .circle)
             }
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 24)
         .background(
-            LinearGradient(colors: [Color.black.opacity(0.55), .clear],
+            LinearGradient(colors: [Color.black.opacity(0.45), .clear],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
         )
@@ -232,16 +236,20 @@ struct PlayerView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            // 拖动只更新预览时间，不驱动 VLC：连续 seek 会把播放器卡死
                             scrubbing = true
                             let x = min(max(0, value.location.x), geo.size.width)
                             scrubTime = Double(x / geo.size.width) * total
-                            // 拖动时直接 seek（VLC position 设置开销很小），跟手不闪回
-                            presentation.engine.seek(to: scrubTime)
                         }
                         .onEnded { value in
                             let x = min(max(0, value.location.x), geo.size.width)
-                            presentation.engine.seek(to: Double(x / geo.size.width) * total)
-                            scrubbing = false
+                            let target = Double(x / geo.size.width) * total
+                            scrubTime = target
+                            presentation.engine.seek(to: target)
+                            // 松手后短暂保持预览值，等 VLC 应用新位置再回到实时进度
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                scrubbing = false
+                            }
                         }
                 )
             }
@@ -258,9 +266,10 @@ struct PlayerView: View {
                 HStack(spacing: 6) {
                     Button { seekBy(-10) } label: {
                         Image(systemName: "gobackward.10")
-                            .font(.system(size: 22))
+                            .font(.system(size: 20))
                             .foregroundColor(.white)
-                            .frame(width: 42, height: 42)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
                     Button {
                         presentation.toggle()
@@ -268,20 +277,21 @@ struct PlayerView: View {
                         scheduleHide()
                     } label: {
                         Image(systemName: presentation.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 26))
+                            .font(.system(size: 24))
                             .foregroundColor(.white)
-                            .frame(width: 48, height: 48)
-                            .background(Color.white.opacity(0.12), in: Circle())
+                            .frame(width: 52, height: 52)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
                     Button { seekBy(10) } label: {
                         Image(systemName: "goforward.10")
-                            .font(.system(size: 22))
+                            .font(.system(size: 20))
                             .foregroundColor(.white)
-                            .frame(width: 42, height: 42)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
                 }
 
-                HStack(spacing: 2) {
+                HStack(spacing: 6) {
                     Button {
                         speedMenuOpen.toggle()
                         toolsPanelOpen = false
@@ -290,7 +300,8 @@ struct PlayerView: View {
                         Text(rateLabel)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(minWidth: 42, minHeight: 42)
+                            .frame(minWidth: 44, minHeight: 36)
+                            .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     Button {
                         toolsPanelOpen.toggle()
@@ -298,9 +309,10 @@ struct PlayerView: View {
                         speedMenuOpen = false
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 20))
+                            .font(.system(size: 18))
                             .foregroundColor(.white)
-                            .frame(width: 42, height: 42)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.interactive(), in: .circle)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -344,9 +356,7 @@ struct PlayerView: View {
                     }
                 }
                 .frame(width: 96)
-                .background(Color(hex: 0x1E1E20).opacity(0.96))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .shadow(radius: 16)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
                 .padding(.trailing, 16)
                 .padding(.bottom, 104)
             }
@@ -399,10 +409,7 @@ struct PlayerView: View {
                     .frame(maxHeight: 320)
                 }
                 .frame(width: 300)
-                .background(Color(hex: 0x18181C).opacity(0.94))
-                .clipShape(RoundedRectangle(cornerRadius: 22))
-                .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.white.opacity(0.08), lineWidth: 1))
-                .shadow(radius: 32)
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
                 .padding(.trailing, 12)
                 .padding(.bottom, 108)
             }
@@ -578,14 +585,10 @@ struct PlayerView: View {
 
                 switch axis {
                 case .horizontal:
+                    // 横滑只更新预览，松手才 seek：连续驱动 VLC 会卡死+弹回
                     let target = max(0, dragStartTime + Double(value.translation.width) / Double(width) * 120)
                     seekPreview = target
                     seekingFlash = true
-                    let now = Date().timeIntervalSince1970
-                    if now - lastSeekAt > 0.18 {
-                        lastSeekAt = now
-                        presentation.engine.seek(to: target)
-                    }
                 case .vertical:
                     let dy = Double(value.translation.height)
                     if value.location.x < width / 2 {

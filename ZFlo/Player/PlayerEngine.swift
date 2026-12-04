@@ -135,14 +135,14 @@ final class PlayerEngine: NSObject, ObservableObject {
         var target = max(0, seconds)
         if duration > 1 {
             target = min(target, max(0, duration - 0.5))
-            mediaPlayer.position = min(1, max(0, Float(target / duration)))
-        } else {
-            // 时长未知（部分 HLS）时直接设 time，position 没有可用的分母
-            mediaPlayer.time = VLCTime(int: Int32(target * 1000))
         }
+        // 用绝对时间 seek，不用 position：position 是浮点比例，HLS/直播源下
+        // duration 尚未就绪或变化时会被 VLC 量化回旧位置（快进后弹回+卡死的根因）
+        mediaPlayer.time = VLCTime(int: Int32(target * 1000))
         currentTime = target
         onSeek?(target)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        // 给 VLC 0.6s 应用新位置；期间 tick 不覆盖 currentTime，UI 不闪回
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.isSeeking = false
         }
     }
@@ -227,7 +227,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var lastSaved = 0.0
     private func tick() {
         guard mediaPlayer.media != nil else { return }
-        currentTime = Double(mediaPlayer.time.intValue) / 1000.0
+        // seek 窗口期内不读 VLC 时间：旧位置还没切过去，读回来会让进度条闪回
+        if !isSeeking {
+            currentTime = Double(mediaPlayer.time.intValue) / 1000.0
+        }
         let length = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
         if length > 0 { duration = length }
 
