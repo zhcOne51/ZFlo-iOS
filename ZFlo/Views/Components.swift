@@ -63,7 +63,6 @@ struct VideoCard: View {
     var highlight: String = ""
 
     @State private var thumb: UIImage?
-    @State private var thumbFailed = false
     @State private var showingPlaylistPicker = false
     @ObservedObject private var favorites = FavoriteService.shared
 
@@ -226,16 +225,13 @@ struct VideoCard: View {
     private func loadThumb() async {
         // 源视频：远程封面（vod_pic），地址先归一化再带 Referer 请求
         if video.isSource {
-            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else {
-                thumbFailed = true
-                return
-            }
+            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return }
             if let cached = RemoteImageService.shared.cachedImage(for: raw) {
                 thumb = cached
                 return
             }
             let image = await RemoteImageService.shared.image(for: raw, referer: video.referer)
-            if let image { thumb = image } else { thumbFailed = true }
+            if let image { thumb = image }
             return
         }
         // 本地视频：AVFoundation 截帧
