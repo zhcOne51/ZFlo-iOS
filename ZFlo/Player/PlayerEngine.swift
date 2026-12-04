@@ -161,25 +161,25 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     /// 画面比例：auto=原始比例自适应；16:9/4:3 强制宽高比；fill=裁剪填满。
     /// MobileVLCKit 的 videoAspectRatio / videoCropGeometry 是 C 字符串（strdup 后由 VLC 释放）。
+    /// 不碰 scaleFactor：它是 macOS VLCKit 的 API，MobileVLCKit 没有，会导致编译失败。
     func setAspectMode(_ mode: String) {
         switch mode {
         case "16:9":
             mediaPlayer.videoAspectRatio = strdup("16:9")
             mediaPlayer.videoCropGeometry = nil
-            mediaPlayer.scaleFactor = 1
         case "4:3":
             mediaPlayer.videoAspectRatio = strdup("4:3")
             mediaPlayer.videoCropGeometry = nil
-            mediaPlayer.scaleFactor = 1
         case "fill":
-            // scaleFactor=0：VLC 以原始像素铺满 drawable，超出部分裁掉，等效 CSS cover
+            // fill 用 crop geometry 把画面裁成 drawable 的宽高比（等效 CSS cover）
             mediaPlayer.videoAspectRatio = nil
-            mediaPlayer.videoCropGeometry = nil
-            mediaPlayer.scaleFactor = 0
+            let screen = UIScreen.main.bounds
+            let w = Int(max(screen.width, screen.height))
+            let h = Int(min(screen.width, screen.height))
+            mediaPlayer.videoCropGeometry = strdup("\(w)x\(h)+0+0")
         default:
             mediaPlayer.videoAspectRatio = nil
             mediaPlayer.videoCropGeometry = nil
-            mediaPlayer.scaleFactor = 1
         }
     }
 
