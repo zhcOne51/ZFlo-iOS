@@ -401,7 +401,7 @@ final class SourceService {
                 if !detailEntries.isEmpty { entries = detailEntries }
             }
 
-            let saved = saveEntries(entries, sourceId: source.id, replace: true)
+            // 空结果不能算成功：保留旧条目/旧计数，明确报错（对齐桌面 P0-2）
             guard !entries.isEmpty else {
                 updated.status = "error"
                 updated.lastError = "未解析到任何条目（源可能返回空内容、防护页或接口结构已变更）"
