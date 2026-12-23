@@ -6,7 +6,7 @@ extension Notification.Name {
 }
 
 /// 全屏播放器独立窗口容器
-/// 关键设计：收起（hide）只把窗口 hidden 掉，窗口与 VLC drawable 都不销毁，
+/// 收起（hide）只把窗口 hidden 掉，窗口与 VLC drawable 都不销毁：
 /// 因此「收起 mini 再展开」「锁屏回来」都是原实例原画面，不会黑屏、不会重新起播，
 /// 也不会与 sheet 的关闭动画竞争导致 isPlayerPresented 卡死在 true。
 final class PlayerWindowController {
@@ -14,7 +14,7 @@ final class PlayerWindowController {
 
     private(set) var isVisible = false
     private var window: UIWindow?
-    private var hosting: UIHostingController<PlayerWindowContent>?
+    private var hosting: PlayerHostingController?
     private(set) var currentSessionID: UUID?
 
     private init() {}
@@ -23,13 +23,11 @@ final class PlayerWindowController {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !session.isClosed else { return }
         ensureWindow(session: session)
-        // 先让主窗口恢复竖屏几何（若之前全屏播放器转过横屏，AppDelegate 已限制主界面竖屏）
         window?.isHidden = false
         isVisible = true
         NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
-        // 同步状态栏与方向
+        session.engine.refreshDrawable()
         hosting?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     func hide() {
@@ -37,7 +35,6 @@ final class PlayerWindowController {
         window?.isHidden = true
         isVisible = false
         NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
-        // 回到竖屏主界面
         restorePortraitForMainApp()
     }
 
@@ -51,21 +48,17 @@ final class PlayerWindowController {
         restorePortraitForMainApp()
     }
 
-    /// 让主界面恢复竖屏（请求 scene 的几何更新）
     func restorePortraitForMainApp() {
         for scene in UIApplication.shared.connectedScenes {
             guard let ws = scene as? UIWindowScene else { continue }
             ws.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
         }
-        UIViewController.attemptRotationToDeviceOrientation()
     }
 
-    /// 播放器内切换横竖屏
     func setLandscape(_ landscape: Bool) {
         guard let scene = window?.windowScene else { return }
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscape : .portrait))
         hosting?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     private func ensureWindow(session: PlayerPresentation) {
@@ -81,24 +74,36 @@ final class PlayerWindowController {
         }
 
         if currentSessionID != session.id || hosting == nil {
-            let root = PlayerWindowContent(session: session)
-                .environmentObject(appState)
-                .preferredColorScheme(.dark)
-            if let host = hosting {
-                host.rootView = root
-            } else {
-                let host = PlayerHostingController(rootView: root)
-                host.view.backgroundColor = .black
-                hosting = host
-                window?.rootViewController = host
-            }
+            let host = PlayerHostingController(session: session, appState: appState)
+            host.view.backgroundColor = .black
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.view.frame = window?.bounds ?? .zero
+            hosting = host
+            window?.rootViewController = host
             currentSessionID = session.id
         }
-        hosting?.view.frame = window?.bounds ?? UIScreen.main.bounds
     }
 }
 
-private final class PlayerHostingController<Content: View>: UIHostingController<Content> {
+private final class PlayerHostingController: UIHostingController<AnyView> {
+    private let session: PlayerPresentation
+
+    init(session: PlayerPresentation, appState: AppState) {
+        self.session = session
+        let content = PlayerView(
+            presentation: session,
+            onMinimize: { appState.minimizePlayer() },
+            onClose: { appState.closePlayer() }
+        )
+        .environmentObject(appState)
+        .preferredColorScheme(.dark)
+        super.init(rootView: AnyView(content))
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         .allButUpsideDown
     }
@@ -106,31 +111,39 @@ private final class PlayerHostingController<Content: View>: UIHostingController<
     override var shouldAutorotate: Bool { true }
 
     override var prefersStatusBarHidden: Bool { false }
-}
 
-/// 播放器窗口根视图：跟随设备物理方向切换横竖屏
-struct PlayerWindowContent: View {
-    let session: PlayerPresentation
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        session.engine.refreshDrawable()
+    }
 
-    var body: some View {
-        PlayerView(
-            presentation: session,
-            onMinimize: { AppState.shared.minimizePlayer() },
-            onClose: { AppState.shared.closePlayer() }
-        )
-        .id(session.id)
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            let orientation = UIDevice.current.orientation
-            guard PlayerWindowController.shared.isVisible else { return }
-            if orientation.isLandscape {
-                PlayerWindowController.shared.setLandscape(true)
-            } else if orientation.isPortrait {
-                PlayerWindowController.shared.setLandscape(false)
-            }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(orientationChanged),
+                                               name: UIDevice.orientationDidChangeNotification,
+                                               object: nil)
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(appWillEnterForeground),
+                                               name: UIApplication.willEnterForegroundNotification,
+                                               object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func orientationChanged() {
+        guard PlayerWindowController.shared.isVisible else { return }
+        let orientation = UIDevice.current.orientation
+        if orientation.isLandscape {
+            PlayerWindowController.shared.setLandscape(true)
+        } else if orientation.isPortrait {
+            PlayerWindowController.shared.setLandscape(false)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            // 回前台时重设 drawable 大小，防止黑屏有声音
-            session.engine.refreshDrawable()
-        }
+    }
+
+    @objc private func appWillEnterForeground() {
+        session.engine.refreshDrawable()
     }
 }

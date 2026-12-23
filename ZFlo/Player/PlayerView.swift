@@ -688,7 +688,7 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: UIGestureRecognizerDelegate
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         true
     }
 
@@ -1043,7 +1043,7 @@ struct VLCVideoViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> VLCVideoContainerView {
         // 每个 PlayerEngine 复用同一个承载视图：窗口 hide/show 不重建 drawable，避免黑屏
-        if let existing = player.currentDrawableView() {
+        if let existing = player.currentDrawableView() as? VLCVideoContainerView {
             player.attachDrawable(existing)
             return existing
         }

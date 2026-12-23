@@ -336,14 +336,11 @@ final class DownloadService: NSObject, ObservableObject {
             request: req,
             destination: tmpURL
         ) { [weak self] written, total in
-            guard let self, let task = Database.shared.downloadTask(id: taskID), task.status == "running" else { return }
-            var task = task
-            if task.status == "running" {
-                task.downloadedSize = written
-                if total > 0 { task.totalSize = total }
-                task.updatedAt = Date().timeIntervalSince1970
-                self.update(task)
-            }
+            guard let self, var updated = Database.shared.downloadTask(id: taskID), updated.status == "running" else { return }
+            updated.downloadedSize = written
+            if total > 0 { updated.totalSize = total }
+            updated.updatedAt = Date().timeIntervalSince1970
+            self.update(updated)
         }
 
         switch result {
@@ -635,13 +632,13 @@ private final class StreamDownloadRunner: NSObject, URLSessionDownloadDelegate, 
                 let task = session.downloadTask(with: request)
                 lock.lock()
                 ctx.session = session
-                contexts[k] = ctx
+                contexts[key] = ctx
                 // 用 taskDescription 存 key，避免 taskIdentifier 跨 session 冲突
-                task.taskDescription = "zflo-stream-\(k)"
+                task.taskDescription = "zflo-stream-\(key)"
                 lock.unlock()
                 task.resume()
                 // 防止在 continuation 注册前就被取消导致漏取消
-                if Task.isCancelled { cancel(key: k) }
+                if Task.isCancelled { cancel(key: key) }
             }
         }, onCancel: {
             self.cancel(key: key)
