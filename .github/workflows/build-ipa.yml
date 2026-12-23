@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macos-15 标签现在指向 arm64 runner，近期持续抢不到机器（job 15 分钟后被取消）；
+    # 改用同镜像的 x64 标准 runner（自带 Xcode 26.3，可编译 iOS 26 SDK）。
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - name: Checkout
