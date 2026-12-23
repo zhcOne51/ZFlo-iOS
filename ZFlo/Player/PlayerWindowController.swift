@@ -26,6 +26,14 @@ private final class PlayerRotationContainerView: UIView {
     var rotationAngle: CGFloat = 0
     var targetWidth: CGFloat = 0
     var targetHeight: CGFloat = 0
+    var fixedInsets: UIEdgeInsets = UIEdgeInsets(top: 44, left: 0, bottom: 0, right: 0) {
+        didSet {
+            if oldValue != fixedInsets {
+                for sub in subviews { sub.setNeedsLayout() }
+            }
+        }
+    }
+    override var safeAreaInsets: UIEdgeInsets { fixedInsets }
 
     func applyGeometry() {
         guard let superview else { return }
@@ -159,8 +167,9 @@ final class PlayerWindowController {
                 let isDeviceLandscape = UIDevice.current.orientation.isLandscape
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: isDeviceLandscape ? .landscape : .portrait))
             }
+            container.fixedInsets = UIEdgeInsets(top: 44, left: 0, bottom: 0, right: 0)
             hosting.setNeedsStatusBarAppearanceUpdate()
-            setNeedsStatusBarHidden(false)
+            setNeedsStatusBarHidden(true)
 
         case .portrait:
             hosting.supportedOrientations = .portrait
@@ -173,6 +182,7 @@ final class PlayerWindowController {
                 container.targetHeight = screenBounds.height
                 container.applyGeometry()
             }
+            container.fixedInsets = UIEdgeInsets(top: 40, left: 0, bottom: 0, right: 0)
             setNeedsStatusBarHidden(true)
 
         case .landscape:
@@ -182,10 +192,19 @@ final class PlayerWindowController {
             // 根据当前容器已旋转的方向决定 +pi/2 还是 -pi/2（保持方向切换最短路径）
             let currentRad = container.rotationAngle
             let targetRad: CGFloat = currentRad < 0 ? -.pi / 2 : .pi / 2
-            lockedAngle = targetRad
+            // 按手机握持方向决定横屏旋转角度：设备摄像头/顶部朝左 (landscapeLeft) 时内容顶部也应转到左侧 (-pi/2)
+            let dev = UIDevice.current.orientation
+            let signedAngle: CGFloat
+            if dev == .landscapeLeft { signedAngle = -.pi / 2 }
+            else if dev == .landscapeRight { signedAngle = .pi / 2 }
+            else { signedAngle = targetRad }
+            _ = lockedAngle
+            container.fixedInsets = UIEdgeInsets(top: 0, left: 48, bottom: 0, right: 48)
+            let actualTargetRad = signedAngle
+            lockedAngle = actualTargetRad
             // 宽高互换：容器旋转 90 度后占据整个屏幕，内容宽高分别是屏幕高、屏幕宽
             runLayoutChange(animated: animated) {
-                container.rotationAngle = targetRad
+                container.rotationAngle = actualTargetRad
                 container.targetWidth = screenBounds.height
                 container.targetHeight = screenBounds.width
                 container.applyGeometry()
@@ -336,13 +355,17 @@ private final class PlayerWindowRootController: UIViewController {
     }
 
     override var prefersStatusBarHidden: Bool {
-        PlayerWindowController.shared.fullscreenMode.isFullscreen
+        PlayerWindowController.shared.isVisible
     }
 
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
-        PlayerWindowController.shared.fullscreenMode.isFullscreen
+        true
+    }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        PlayerWindowController.shared.fullscreenMode == .autoRotate ? [] : .bottom
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }

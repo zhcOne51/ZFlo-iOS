@@ -119,7 +119,7 @@ struct PlayerView: View {
                 speedMenuOverlay
             }
         }
-        .statusBarHidden(isFullscreenLocked)
+        .statusBarHidden(true)
         .onAppear {
             initialBrightness = UIScreen.main.brightness
             presentation.startPlayback()
