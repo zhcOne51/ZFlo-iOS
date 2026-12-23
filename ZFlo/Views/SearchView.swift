@@ -90,7 +90,7 @@ struct SearchView: View {
         .sheet(item: $pickerVideo) { video in
             SourcePickerSheet(video: video) { picked in
                 pickerVideo = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     play(picked)
                 }
             }

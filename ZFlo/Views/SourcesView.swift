@@ -94,7 +94,7 @@ struct SourcesView: View {
                 SourcePickerSheet(video: video) { picked in
                     pickerVideo = nil
                     // 等选源 sheet 收起后再弹全屏播放器，避免两个 presentation 撞车
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                         play(picked)
                     }
                 }

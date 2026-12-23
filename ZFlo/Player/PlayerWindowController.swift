@@ -48,21 +48,68 @@ final class PlayerWindowController {
 
     // MARK: - 展示 / 收起 / 关闭
 
+    private var pendingShowRetries = 0
+
     func show(session: PlayerPresentation) {
         guard !session.isClosed else { return }
         sessionRef = session
 
-        if let host = presentedHost, isVisible, host.presentingViewController != nil {
-            isVisible = true
-            UIApplication.shared.isIdleTimerDisabled = true
+        if let host = presentedHost, isVisible, host.presentingViewController != nil, !host.isBeingDismissed {
             host.session = session
             host.rootView = makeRootView(session: session)
+            isVisible = true
+            UIApplication.shared.isIdleTimerDisabled = true
             NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
             session.engine.refreshDrawable()
             return
         }
 
-        guard let presenter = topMostPresenter() else { return }
+        presentWhenReady(session: session)
+    }
+
+    private func presentWhenReady(session: PlayerPresentation) {
+        guard !session.isClosed else { return }
+        sessionRef = session
+
+        // 若旧播放器模态还在：先无动画 dismiss 再弹新会话
+        if let old = presentedHost, old.presentingViewController != nil {
+            if old.isBeingDismissed {
+                scheduleRetryPresent(session: session, delay: 0.12)
+                return
+            }
+            old.dismiss(animated: false) { [weak self] in
+                self?.presentedHost = nil
+                self?.presentWhenReady(session: session)
+            }
+            return
+        }
+
+        guard let root = rootPresenter() else {
+            scheduleRetryPresent(session: session, delay: 0.15)
+            return
+        }
+
+        // 找到当前最顶层的已展示视图控制器；若存在非播放器的弹窗（选源 sheet 等）且正在关闭或仍挂在屏幕上，
+        // 直接从根视图控制器统一 dismiss 所有弹窗（无动画，立即让位），完成后立刻弹播放器。
+        if let top = topMostPresenter(), top !== root {
+            root.dismiss(animated: false) { [weak self] in
+                self?.doPresentPlayer(session: session)
+            }
+            scheduleFallbackForcePresent(session: session)
+            return
+        }
+
+        doPresentPlayer(session: session)
+    }
+
+    private func doPresentPlayer(session: PlayerPresentation) {
+        guard !session.isClosed else { return }
+        if let existing = presentedHost, existing.presentingViewController != nil, !existing.isBeingDismissed {
+            return
+        }
+        guard let presenter = rootPresenter() else { return }
+
+        pendingShowRetries = 0
         let host = PlayerFullscreenHostingController(
             session: session,
             rootView: makeRootView(session: session),
@@ -82,6 +129,43 @@ final class PlayerWindowController {
             session.engine.refreshDrawable()
             host.setNeedsStatusBarAppearanceUpdate()
         }
+
+        // 0.8 秒后自检：若这次 present 被系统吞了（host 不在 window 上），自动重试直到成功
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            if self.presentedHost === host, host.view.window == nil {
+                self.presentedHost = nil
+                self.presentedHost = nil
+                self.presentWhenReady(session: session)
+            }
+        }
+    }
+
+    private func scheduleRetryPresent(session: PlayerPresentation, delay: TimeInterval) {
+        pendingShowRetries += 1
+        guard pendingShowRetries < 25 else {
+            doPresentPlayer(session: session)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.presentWhenReady(session: session)
+        }
+    }
+
+    private func scheduleFallbackForcePresent(session: PlayerPresentation) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, !session.isClosed else { return }
+            if self.presentedHost?.view.window == nil {
+                self.doPresentPlayer(session: session)
+            }
+        }
+    }
+
+    private func rootPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return nil }
+        return scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? scene.windows.first(where: { !$0.isHidden })?.rootViewController
     }
 
     /// 收起为 mini 播放条：dismiss 模态但不停止播放、不释放会话与 drawable
