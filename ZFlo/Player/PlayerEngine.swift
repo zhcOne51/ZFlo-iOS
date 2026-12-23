@@ -132,8 +132,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         let isLoopbackProxy = url.host == "127.0.0.1" || url.host == "localhost"
         let networkCache: Int
         if isLoopbackProxy {
-            // 本地并发预取代理：数据就在本机，300ms 缓存即可实现秒起播、秒 seek（seek 命中本地缓存毫秒完成）
-            networkCache = 300
+            // 本地并发预取代理：数据就在本机磁盘，1.5s 起播缓存实现秒开且播放顺滑
+            networkCache = 1500
         } else if isNetwork {
             // 直连慢源：加大缓冲到 5 秒减少断粮
             networkCache = 5000

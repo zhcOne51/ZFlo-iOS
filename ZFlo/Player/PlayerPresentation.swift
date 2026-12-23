@@ -280,13 +280,30 @@ final class PlayerPresentation: ObservableObject, Identifiable {
                 DispatchQueue.main.async {
                     guard let self, seq == self.loadSeq, !self.isClosed else { return }
                     let finalURL = localProxyURL?.absoluteString ?? key
-                    // 若走了本地代理（分片已被并发预取进内存/磁盘），本地缓存读取极快，VLC 缓存只需小窗口即可秒开秒跳
-                    self.engine.networkCachingOverride = (localProxyURL != nil) ? 300 : nil
+                    // 走本地代理时分片已由后台并发预取落盘，本地读取极快；network-caching 设 1500ms 保持播放顺滑不抖
+                    self.engine.networkCachingOverride = (localProxyURL != nil) ? 1500 : nil
                     self.engine.play(urlString: finalURL,
                                      fromStart: fromStart,
                                      resume: resume,
                                      referer: localProxyURL != nil ? nil : referer,
                                      userAgent: userAgent)
+
+                    // 兜底保险：若走本地代理 12 秒内仍未能起播（极个别源拦截回环/网络异常），自动切回原始直链重试
+                    if localProxyURL != nil {
+                        let originalKey = key
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+                            guard let self, seq == self.loadSeq, !self.isClosed else { return }
+                            let targetStart = resume > 0 ? resume : 0
+                            if self.engine.isBuffering && abs(self.engine.currentTime - targetStart) < 1.5 && self.engine.errorMessage == nil {
+                                self.engine.networkCachingOverride = 4000
+                                self.engine.play(urlString: originalKey,
+                                                 fromStart: fromStart,
+                                                 resume: resume,
+                                                 referer: referer,
+                                                 userAgent: userAgent)
+                            }
+                        }
+                    }
                 }
             }
         } else {

@@ -1,175 +1,151 @@
 import Foundation
 import Darwin
 
-/// 本地 HLS 并发预取代理（解决源站单分片串行下载 4~5 秒导致的起播/快进极慢）
-/// 原理：源站 CDN 单连接拉一片 1.5MB 要 3~5 秒，串行根本喂不饱播放器；而 16 片并发拉只需 3 秒。
-/// 本代理在本机回环 127.0.0.1 起一个极轻量 POSIX HTTP 服务：
-/// - 把远端 m3u8（含多层 master 嵌套）重写为本地地址；
-/// - VLC 请求本地 m3u8 时毫秒级返回（后台预取，绝不阻塞回包）；
-/// - 后台 8 路并发预取播放窗口内 24 个分片并落盘缓存；
-/// - VLC 请求任意分片时：命中缓存立即回；未命中优先拉当前片，并立即把预取窗口中心移到该片位置（seek 跟手）。
-/// 全程使用 GCD + URLSession（不占用 Swift cooperative 线程池）。
+/// 本机回环 HLS 并发预取代理（纯手机本地运行，与电脑无关）
+///
+/// 解决的核心问题：源站单片下载需 3~5 秒，播放器串行拉片跟不上播放速度，快进时需重新串行拉片。
+/// 原理与桌面/网页版 hls.js 一致：后台 8 路并发预取未来分片并缓存到本地磁盘，播放器从本机 127.0.0.1 读取。
+///
+/// 连接模型：每个客户端连接交给一个独立的 GCD 后台线程同步处理——
+/// 拉取分片 → 完整写入 socket → 再关闭连接。绝不在请求未完成前关闭连接，也不会让慢请求阻塞 accept 主循环。
 final class LocalHLSProxy: @unchecked Sendable {
     static let shared = LocalHLSProxy()
 
     private var serverSocket: Int32 = -1
     private(set) var port: UInt16 = 0
-    private var startLock = NSLock()
+    private let startLock = NSLock()
     private let acceptQueue = DispatchQueue(label: "zflo.hlsproxy.accept", qos: .userInitiated)
-    private let workerQueue = DispatchQueue(label: "zflo.hlsproxy.worker", qos: .userInitiated, attributes: .concurrent)
+    /// 客户端连接处理并发队列（每个连接一个 block，阻塞等待上游下载只占该 GCD 线程，不占 Swift 协作线程池）
+    private let connQueue = DispatchQueue(label: "zflo.hlsproxy.conn", qos: .userInitiated, attributes: .concurrent)
 
-    // 会话：一个播放 URL 对应一个 session token（保留最近 4 个会话）
     private struct Session {
         let token: String
         let rootPlaylistURL: String
         let referer: String?
         let userAgent: String
         let headers: [String: String]
-        var mediaPlaylistURL: String?
     }
+    private let stateLock = NSLock()
     private var sessions: [String: Session] = [:]
-    private var order: [String] = []
-    private let lock = NSLock()
+    private var sessionOrder: [String] = []
 
-    // 磁盘分片缓存（LRU，上限 600MB）
+    // 磁盘分片缓存（上限 500MB LRU）
     private let cacheDir: URL
-    private var accessLog: [String: TimeInterval] = [:]
     private let cacheLock = NSLock()
-    private let maxCacheBytes: Int64 = 600 * 1024 * 1024
+    private let maxCacheBytes: Int64 = 500 * 1024 * 1024
 
-    // 预取调度状态（按 session token 隔离）
-    private struct PrefetchState {
-        var targetCenterURL: String = ""
-        var generation: Int = 0
-    }
-    private var prefetchBySession: [String: PrefetchState] = [:]
+    // 纯异步后台预取状态（用 URLSession 异步回调驱动，不占任何阻塞线程）
+    private var prefetchMeta: [String: (referer: String?, ua: String, headers: [String: String])] = [:]
+    private var prefetchList: [String: [String]] = [:]
+    private var prefetchCenter: [String: Int] = [:]
+    private var prefetchPending: [String] = [] // 保存 segURL（全局队列，配合当前活跃 session）
+    private var prefetchActiveToken: String = ""
+    private var prefetchActiveCount = 0
+    private var prefetchInflightURLs = Set<String>()
+    private let maxPrefetchInflight = 8
 
-    /// 前景会话：专供 VLC 当前正在等的分片/列表请求，绝不与后台预取抢连接
+    /// 前景请求专用连接池（m3u8 列表与未缓存分片）：连接上限 32，多个 VLC 并发请求互不排队
     private let foregroundSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral
-        c.httpMaximumConnectionsPerHost = 6
-        c.timeoutIntervalForRequest = 15
-        c.timeoutIntervalForResource = 25
+        c.httpMaximumConnectionsPerHost = 32
+        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForResource = 35
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
     }()
 
-    /// 后台预取会话：独立连接池并发拉未来分片
+    /// 预取专用 URLSession（独立连接池，绝不与前景拉取争抢）
     private let prefetchSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.httpMaximumConnectionsPerHost = 8
-        c.timeoutIntervalForRequest = 18
+        c.timeoutIntervalForRequest = 20
         c.timeoutIntervalForResource = 30
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
     }()
 
     private init() {
-        cacheDir = FileSystem.thumbsDir.deletingLastPathComponent()
-            .appendingPathComponent("HLSCache", isDirectory: true)
+        cacheDir = FileSystem.thumbsDir.deletingLastPathComponent().appendingPathComponent("HLSCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         start()
     }
 
     // MARK: - 公开接口
 
-    /// 为给定的源播放地址生成本地代理 URL；非 http(s) 或直播非 HLS 返回原地址
+    /// 在调用方后台线程执行（含网页直链解析，最多约 4~5 秒）
     func localURL(for rawURL: String, referer: String? = nil, userAgent: String? = nil, headers: [String: String] = [:]) -> URL? {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") else { return nil }
-
-        // 若非明确 HLS（无 .m3u8 后缀），先探测是否网页中转页（/share/ 等），解出真实 m3u8
-        var finalPlaylistURL = trimmed
-        let kind = SourceParser.inferMediaUrlKind(trimmed)
-        if !kind.isHls {
-            let isMp4Like = kind.ext != "http" && kind.ext != ".html"
-            if isMp4Like {
-                // 纯 mp4 直链不经过 HLS 代理（直接 VLC 播放，保留原生 mp4 seek）
-                return nil
-            }
-            // 无扩展名播放地址 / share 页：同步解析超时控制在 6s 内（在调用方后台线程执行）
-            if let resolved = resolvePageToM3U8Sync(trimmed, referer: referer, headers: headers, timeout: 6) {
-                finalPlaylistURL = resolved
-            } else {
-                // 解不出 m3u8 的直接返回 nil（让 VLC 原样尝试，不误把 mp4 塞进 m3u8 解析）
-                return nil
-            }
-        }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
 
         startLock.lock()
         if serverSocket < 0 { start() }
         startLock.unlock()
         guard port > 0 else { return nil }
 
-        let token = String(format: "%08x", arc4random())
-        let ua = (userAgent?.isEmpty == false ? userAgent! : HTTPClient.desktopUserAgent)
-        let sess = Session(token: token, rootPlaylistURL: finalPlaylistURL, referer: referer, userAgent: ua, headers: headers, mediaPlaylistURL: nil)
-        lock.lock()
-        sessions[token] = sess
-        order.append(token)
-        while order.count > 6 {
-            let old = order.removeFirst()
-            sessions.removeValue(forKey: old)
-            prefetchBySession.removeValue(forKey: old)
-        }
-        lock.unlock()
-
-        guard let enc = finalPlaylistURL.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
-        // 用 query 形式传 id 与 u，避免 path 中编码斜杠问题
-        return URL(string: "http://127.0.0.1:\(port)/m3u8?sid=\(token)&u=\(enc)")
-    }
-
-    func stopSession(for urlString: String) {
-        // 不做激进清理（保留分片缓存便于重进秒开）
-    }
-
-    // MARK: - 网页中转页解直链（/share/<id> → const url = "..."）
-
-    private func resolvePageToM3U8Sync(_ pageURL: String, referer: String?, headers: [String: String], timeout: TimeInterval) -> String? {
-        let sem = DispatchSemaphore(value: 0)
-        let box = LockedBox<String?>()
-        workerQueue.async {
-            let reqBox = self.makeRequestSync(url: pageURL, referer: referer, headers: headers, timeout: timeout)
-            guard let req = reqBox, let (data, resp) = try? self.dataSync(req), (resp as? HTTPURLResponse)?.statusCode ?? 0 == 200 else {
-                sem.signal()
-                return
+        var playlistURL = trimmed
+        let kind = SourceParser.inferMediaUrlKind(trimmed)
+        if !kind.isHls {
+            // mp4 / mkv / ts 直链不经过 HLS 代理（VLC 原生 mp4 seek 很快）
+            if kind.ext != "http" && kind.ext != ".html" {
+                return nil
             }
-            let html = SourceParser.decodeText(data)
-            let resolved = self.extractM3U8(fromHTML: html, baseURL: pageURL)
-            box.value = resolved
-            sem.signal()
+            // 网页中转地址（/share/ 等）：尝试解析出真实 m3u8，解析不到就不走代理
+            guard let resolved = resolveM3U8FromWebPage(trimmed, referer: referer, ua: userAgent, timeout: 5),
+                  SourceParser.inferMediaUrlKind(resolved).isHls else {
+                return nil
+            }
+            playlistURL = resolved
         }
-        _ = sem.wait(timeout: .now() + timeout + 1)
-        return box.value ?? nil
+
+        let token = String(format: "%08x%04x", arc4random(), Int(arc4random_uniform(65536)))
+        let ua = (userAgent?.isEmpty == false ? userAgent! : HTTPClient.desktopUserAgent)
+        // 防盗链 Referer 优先级：显式传入 referer > headers["Referer"] > 若解析自中转页则回退到中转页 URL
+        let headerReferer = headers.first { $0.key.caseInsensitiveCompare("Referer") == .orderedSame }?.value
+        let effectiveReferer = (referer?.isEmpty == false ? referer : headerReferer) ?? (playlistURL != trimmed ? trimmed : nil)
+        let sess = Session(token: token, rootPlaylistURL: playlistURL, referer: effectiveReferer, userAgent: ua, headers: headers)
+        stateLock.lock()
+        sessions[token] = sess
+        sessionOrder.append(token)
+        while sessionOrder.count > 8 {
+            let old = sessionOrder.removeFirst()
+            sessions.removeValue(forKey: old)
+        }
+        stateLock.unlock()
+
+        // 本地代理链接直接挂主 m3u8 地址：/p/<token>.m3u8 形式（无 query 编码歧义，VLC 解析最干净）
+        return URL(string: "http://127.0.0.1:\(port)/p/\(token).m3u8")
     }
 
-    private func extractM3U8(fromHTML html: String, baseURL: String) -> String? {
-        let text = SourceParser.normalizeEmbeddedURL(html)
-        // 1) 直接绝对 m3u8 链接
-        let absPattern = #"https?://[^\s"'\`<>\\]+?\.m3u8(?:\?[^\s"'\`<>\\]*)?"#
-        if let r = text.range(of: absPattern, options: [.regularExpression, .caseInsensitive]) {
-            return String(text[r])
+    // MARK: - 网页解 m3u8
+
+    private func resolveM3U8FromWebPage(_ pageURL: String, referer: String?, ua: String?, timeout: TimeInterval) -> String? {
+        guard let req = makeRequest(url: pageURL, referer: referer, ua: ua, headers: [:], timeout: timeout) else { return nil }
+        guard let (data, resp) = fetchDataSync(req), (resp as? HTTPURLResponse)?.statusCode ?? 0 == 200 else { return nil }
+        let html = SourceParser.normalizeEmbeddedURL(SourceParser.decodeText(data))
+        // 1) 绝对 m3u8
+        if let r = html.range(of: #"https?://[^\s"'`<>\\]+?\.m3u8(?:\?[^\s"'`<>\\]*)?"#, options: [.regularExpression, .caseInsensitive]) {
+            return String(html[r])
         }
-        // 2) const url = "/path/xx.m3u8?sign=..." 或 "url":"..." 等键值对中的相对路径
+        // 2) const url = "/2026.../index.m3u8?sign=..."
         let relPatterns = [
             #"["']url["']\s*[:=]\s*["'](/[^"']+\.m3u8[^"']*)["']"#,
-            #"(?i)\b(?:const|var|let)\s+url\s*=\s*["'](/[^"']+)["']"#,
-            #"["'](/(?:[^\s"']+?/)?(?:index|playlist|master|video|mixed)?[^"']*\.m3u8[^"']*)["']"#
+            #"(?i)\b(?:const|var|let)\s+url\s*=\s*["'](/[^"']+\.m3u8[^"']*)["']"#,
+            #"["'](/[^"']+\.m3u8[^"']*)["']"#
         ]
         for pat in relPatterns {
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
-            let range = NSRange(text.startIndex..., in: text)
-            guard let m = regex.firstMatch(in: text, range: range), m.numberOfRanges >= 2,
-                  let captureRange = Range(m.range(at: 1), in: text) else { continue }
-            let rel = String(text[captureRange])
-            if let resolved = URL(string: rel, relativeTo: URL(string: baseURL))?.absoluteString {
-                return resolved
+            let full = NSRange(html.startIndex..., in: html)
+            if let m = regex.firstMatch(in: html, range: full), m.numberOfRanges >= 2,
+               let cr = Range(m.range(at: 1), in: html) {
+                let rel = String(html[cr])
+                if let u = URL(string: rel, relativeTo: URL(string: pageURL))?.absoluteString { return u }
             }
         }
         return nil
     }
 
-    // MARK: - POSIX Socket HTTP 服务
+    // MARK: - Socket 服务
 
     private func start() {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -180,29 +156,23 @@ final class LocalHLSProxy: @unchecked Sendable {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0 // 系统分配空闲端口
+        addr.sin_port = 0
         addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bindResult = withUnsafePointer(to: &addr) {
+        let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindResult == 0 else { close(fd); return }
-        guard listen(fd, 64) == 0 else { close(fd); return }
+        guard ok == 0, listen(fd, 128) == 0 else { close(fd); return }
 
         var bound = sockaddr_in()
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         withUnsafeMutablePointer(to: &bound) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
         }
         port = UInt16(bigEndian: bound.sin_port)
         serverSocket = fd
-
-        acceptQueue.async { [weak self] in
-            self?.acceptLoop(fd: fd)
-        }
+        acceptQueue.async { [weak self] in self?.acceptLoop(fd: fd) }
     }
 
     private func acceptLoop(fd: Int32) {
@@ -212,78 +182,86 @@ final class LocalHLSProxy: @unchecked Sendable {
             let client = accept(fd, &addr, &len)
             if client < 0 {
                 if errno == EINTR { continue }
-                return
+                break
             }
-            // 设置 socket 读写超时 20s，防止 VLC 挂起连接导致 fd 泄漏
-            var tv = timeval(tv_sec: 20, tv_usec: 0)
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            workerQueue.async {
-                self.handleConnection(client)
-            }
+            // 每个连接独立并发 block 处理，处理完在 handleClient 内部关闭 socket
+            connQueue.async { self.handleClient(client) }
         }
     }
 
-    private func handleConnection(_ client: Int32) {
+    /// 一个连接处理到底：支持 HTTP/1.1 Keep-Alive（VLC 复用连接拉多个分片时更快），或者处理完即关闭
+    private func handleClient(_ client: Int32) {
         defer { close(client) }
-        // 读请求头（到 \r\n\r\n 为止）
-        var buffer = [UInt8]()
-        buffer.reserveCapacity(2048)
-        var tmp = [UInt8](repeating: 0, count: 2048)
-        while buffer.count < 16384 {
-            let n = read(client, &tmp, 2048)
-            if n <= 0 { return }
-            buffer.append(contentsOf: tmp[0..<n])
-            if let _ = findHeaderEnd(buffer) { break }
-        }
-        guard let headerEnd = findHeaderEnd(buffer),
-              let headerStr = String(bytes: buffer[0..<headerEnd], encoding: .utf8) else {
-            writeSimpleResponse(client, status: "400 Bad Request", body: Data())
-            return
-        }
-        let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
-        let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else {
-            writeSimpleResponse(client, status: "400 Bad Request", body: Data())
-            return
-        }
-        let method = String(parts[0]).uppercased()
-        let target = String(parts[1])
+        var noSigPipe: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 45, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        // 解析 range header
-        var rangeHeader: String?
-        for line in headerStr.components(separatedBy: "\r\n").dropFirst() {
-            let kv = line.split(separator: ":", maxSplits: 1)
-            if kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "range" {
-                rangeHeader = kv[1].trimmingCharacters(in: .whitespaces)
+        var leftover = [UInt8]()
+        // 单连接循环支持 Keep-Alive（最多 16 个请求后关闭）
+        for _ in 0..<16 {
+            // 读到 \r\n\r\n
+            while true {
+                if let endIdx = findHeaderEndIndex(leftover) {
+                    let headBytes = Array(leftover[0..<endIdx])
+                    leftover.removeSubrange(0..<endIdx)
+                    guard let headStr = String(bytes: headBytes, encoding: .utf8),
+                          let firstLine = headStr.components(separatedBy: "\r\n").first else {
+                        writeResponse(client, status: "400 Bad Request", body: Data(), contentType: "text/plain", keepAlive: false)
+                        return
+                    }
+                    let parts = firstLine.split(separator: " ")
+                    guard parts.count >= 2 else { return }
+                    let method = String(parts[0]).uppercased()
+                    let target = String(parts[1])
+                    let isKeepAlive = headStr.lowercased().contains("connection: keep-alive")
+
+                    // 解析路径：/p/<token>.m3u8 或 /s/<token>/<base64urlEncodedURL>
+                    let pathOnly = target.split(separator: "?").first.map(String.init) ?? target
+                    if pathOnly.hasPrefix("/p/"), pathOnly.hasSuffix(".m3u8") {
+                        let token = String(pathOnly.dropFirst(3).dropLast(5))
+                        handleMasterPlaylist(client: client, method: method, token: token)
+                    } else if pathOnly.hasPrefix("/u/") {
+                        // /u/<base64url>?sid=xxx&kind=seg|list
+                        let query = target.split(separator: "?").dropFirst().first.map(String.init) ?? ""
+                        let queryItems = query.split(separator: "&").reduce(into: [String: String]()) { dict, pair in
+                            let kv = pair.split(separator: "=", maxSplits: 1)
+                            if kv.count == 2 { dict[String(kv[0])] = String(kv[1]) }
+                        }
+                        let token = queryItems["sid"] ?? ""
+                        let kind = queryItems["k"] ?? "seg"
+                        let encoded = String(pathOnly.dropFirst(3))
+                        if let url = decodeBase64URL(encoded) {
+                            if kind == "list" {
+                                handleChildPlaylist(client: client, method: method, token: token, playlistURL: url)
+                            } else {
+                                handleSegment(client: client, method: method, token: token, segURL: url)
+                            }
+                        } else {
+                            writeResponse(client, status: "400 Bad Request", body: Data(), contentType: "text/plain", keepAlive: false)
+                        }
+                    } else {
+                        writeResponse(client, status: "404 Not Found", body: Data(), contentType: "text/plain", keepAlive: false)
+                        return
+                    }
+
+                    if !isKeepAlive { return }
+                    break
+                }
+                var tmp = [UInt8](repeating: 0, count: 4096)
+                let n = read(client, &tmp, 4096)
+                if n <= 0 { return }
+                leftover.append(contentsOf: tmp[0..<n])
+                if leftover.count > 32768 { return }
             }
-        }
-
-        guard let comps = URLComponents(string: "http://127.0.0.1\(target)"),
-              let items = comps.queryItems else {
-            writeSimpleResponse(client, status: "404 Not Found", body: Data())
-            return
-        }
-        let sid = items.first(where: { $0.name == "sid" })?.value ?? ""
-        let u = items.first(where: { $0.name == "u" })?.value ?? ""
-
-        lock.lock()
-        let sess = sessions[sid]
-        lock.unlock()
-
-        if comps.path == "/m3u8" {
-            servePlaylist(client: client, method: method, sessionToken: sid, playlistURL: u, fallbackSession: sess)
-        } else if comps.path == "/seg" {
-            serveSegment(client: client, method: method, sessionToken: sid, segmentURL: u, rangeHeader: rangeHeader, fallbackSession: sess)
-        } else {
-            writeSimpleResponse(client, status: "404 Not Found", body: Data())
         }
     }
 
-    private func findHeaderEnd(_ bytes: [UInt8]) -> Int? {
+    private func findHeaderEndIndex(_ bytes: [UInt8]) -> Int? {
         guard bytes.count >= 4 else { return nil }
         for i in 0...(bytes.count - 4) {
-            if bytes[i] == 13, bytes[i+1] == 10, bytes[i+2] == 13, bytes[i+3] == 10 {
+            if bytes[i] == 13, bytes[i + 1] == 10, bytes[i + 2] == 13, bytes[i + 3] == 10 {
                 return i + 4
             }
         }
@@ -291,506 +269,425 @@ final class LocalHLSProxy: @unchecked Sendable {
     }
 
     private func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-        var sent = 0
-        let total = data.count
-        return data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return true }
-            while sent < total {
-                let n = send(fd, base.advanced(by: sent), total - sent, 0)
+        let count = data.count
+        if count == 0 { return true }
+        var written = 0
+        return data.withUnsafeBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return true }
+            while written < count {
+                let n = send(fd, base.advanced(by: written), count - written, 0)
                 if n <= 0 {
                     if n < 0 && errno == EINTR { continue }
                     return false
                 }
-                sent += n
+                written += n
             }
             return true
         }
     }
 
-    private func writeSimpleResponse(_ fd: Int32, status: String, body: Data, contentType: String = "text/plain", extraHeaders: [String] = []) {
-        var head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n"
-        for h in extraHeaders { head += "\(h)\r\n" }
+    private func writeResponse(_ fd: Int32, status: String, body: Data, contentType: String, keepAlive: Bool, extra: [String] = []) {
+        let connHeader = keepAlive ? "keep-alive" : "close"
+        var head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: \(connHeader)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\n"
+        for e in extra { head += "\(e)\r\n" }
         head += "\r\n"
-        guard let headData = head.data(using: .utf8), writeAll(fd, headData) else { return }
+        guard writeAll(fd, Data(head.utf8)) else { return }
         if !body.isEmpty { _ = writeAll(fd, body) }
     }
 
-    // MARK: - m3u8 处理与本地重写
+    // MARK: - m3u8 拉取与重写
 
-    private func servePlaylist(client: Int32, method: String, sessionToken: String, playlistURL: String, fallbackSession: Session?) {
-        let referer = fallbackSession?.referer
-        let ua = fallbackSession?.userAgent ?? HTTPClient.desktopUserAgent
-        let extraHeaders = fallbackSession?.headers ?? [:]
-
-        guard let req = makeRequestSync(url: playlistURL, referer: referer, headers: extraHeaders, userAgent: ua, timeout: 12),
-              let (data, resp) = try? dataSync(req) else {
-            writeSimpleResponse(client, status: "502 Bad Gateway", body: Data("m3u8 fetch failed".utf8))
+    private func handleMasterPlaylist(client: Int32, method: String, token: String) {
+        stateLock.lock()
+        let sess = sessions[token]
+        stateLock.unlock()
+        guard let sess else {
+            writeResponse(client, status: "404 Not Found", body: Data("session expired".utf8), contentType: "text/plain", keepAlive: false)
             return
         }
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            writeSimpleResponse(client, status: "502 Bad Gateway", body: Data("upstream \(status)".utf8))
+        servePlaylistURL(client: client, method: method, token: token, url: sess.rootPlaylistURL)
+    }
+
+    private func handleChildPlaylist(client: Int32, method: String, token: String, playlistURL: String) {
+        servePlaylistURL(client: client, method: method, token: token, url: playlistURL)
+    }
+
+    private func servePlaylistURL(client: Int32, method: String, token: String, url: String) {
+        stateLock.lock()
+        let sess = sessions[token]
+        stateLock.unlock()
+        let referer = sess?.referer
+        let ua = sess?.userAgent ?? HTTPClient.desktopUserAgent
+        let extra = sess?.headers ?? [:]
+
+        guard let req = makeRequest(url: url, referer: referer, ua: ua, headers: extra, timeout: 15) else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data(), contentType: "text/plain", keepAlive: false)
             return
         }
-        let rawText = SourceParser.decodeText(data)
-        guard rawText.contains("#EXTM3U") else {
-            writeSimpleResponse(client, status: "502 Bad Gateway", body: Data("not m3u8".utf8))
+        guard let (data, resp) = fetchDataSync(req, session: foregroundSession) else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data("timeout".utf8), contentType: "text/plain", keepAlive: false)
             return
         }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data("upstream \(code)".utf8), contentType: "text/plain", keepAlive: false)
+            return
+        }
+        let text = SourceParser.decodeText(data)
+        guard text.contains("#EXTM3U") else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data("not m3u8".utf8), contentType: "text/plain", keepAlive: false)
+            return
+        }
+        let finalURL = (resp as? HTTPURLResponse)?.url?.absoluteString ?? url
+        var out: [String] = []
+        var directSegments: [String] = []
+        var subPlaylists: [String] = []
 
-        let finalURL = (resp as? HTTPURLResponse)?.url?.absoluteString ?? playlistURL
-
-        let lines = rawText.components(separatedBy: CharacterSet.newlines)
-        var outLines: [String] = []
-        var subPlaylistURLs: [String] = []
-        var segmentURLs: [String] = []
-
-        for rawLine in lines {
+        let isMasterPlaylist = text.contains("#EXT-X-STREAM-INF")
+        for rawLine in text.components(separatedBy: CharacterSet.newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             if line.hasPrefix("#") {
-                // 重写 EXT-X-KEY URI 走本地代理（防止加密流跨域/防盗链拉不到 key）
-                if (line.hasPrefix("#EXT-X-KEY:") || line.hasPrefix("#EXT-X-MAP:") || line.hasPrefix("#EXT-X-MEDIA:")),
-                   let r = line.range(of: "URI=\""),
+                // EXT-X-KEY（密钥）和 EXT-X-MAP（初始化段）走 raw 数据通道；EXT-X-MEDIA 是音轨/字幕子列表（m3u8），必须走 list 通道
+                if line.contains("URI=\""), let r = line.range(of: "URI=\""),
                    let endQ = line[r.upperBound...].firstIndex(of: "\"") {
                     let uri = String(line[r.upperBound..<endQ])
-                    if let absURI = absoluteURL(uri, base: finalURL),
-                       let enc = absURI.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
-                        let newURI = "URI=\"http://127.0.0.1:\(port)/seg?sid=\(sessionToken)&u=\(enc)\""
-                        outLines.append(String(line[..<r.lowerBound]) + newURI + String(line[line.index(after: endQ)...]))
+                    if let abs = absoluteURL(uri, base: finalURL) {
+                        let isSubListTag = line.hasPrefix("#EXT-X-MEDIA:")
+                        let proxyPath = makeProxyPath(for: abs, token: token, isPlaylist: isSubListTag)
+                        out.append(String(line[..<r.lowerBound]) + "URI=\"\(proxyPath)\"" + String(line[line.index(after: endQ)...]))
                         continue
                     }
                 }
-                // 不强制传 EXT-X-DISCONTINUITY 以外的广告过滤，保持时长准确
-                outLines.append(line)
-            } else {
-                if let abs = absoluteURL(line, base: finalURL) {
-                    let isSubPlaylist = line.lowercased().contains(".m3u8")
-                    if let enc = abs.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
-                        outLines.append("http://127.0.0.1:\(port)/\(isSubPlaylist ? "m3u8" : "seg")?sid=\(sessionToken)&u=\(enc)")
-                    } else {
-                        outLines.append(abs)
-                    }
-                    if isSubPlaylist {
-                        subPlaylistURLs.append(abs)
-                    } else {
-                        segmentURLs.append(abs)
-                    }
+                out.append(line)
+            } else if let abs = absoluteURL(line, base: finalURL) {
+                // 子列表判断：当前是 master 列表里的行一律是子列表；否则看是否含 m3u8
+                let isPlaylistLine = isMasterPlaylist || line.lowercased().contains("m3u8")
+                out.append(makeProxyPath(for: abs, token: token, isPlaylist: isPlaylistLine))
+                if isPlaylistLine {
+                    subPlaylists.append(abs)
                 } else {
-                    outLines.append(line)
+                    directSegments.append(abs)
                 }
             }
         }
 
-        // 后台触发预取：子 playlist 先预取主分片列表，再并发拉分片
-        let sToken = sessionToken
-        let segList = segmentURLs
-        workerQueue.async {
-            if !segList.isEmpty {
-                self.schedulePrefetch(sessionToken: sToken, segmentURLs: segList, centerIndex: 0)
-            }
-        }
-        for sub in subPlaylistURLs.prefix(2) {
-            // 顺便后台预取第一个子播放列表里的分片（这样 VLC 再请求子列表时也能提前开始拉分片）
-            let sRef = referer
-            let sUA = ua
-            workerQueue.async {
-                guard let r = self.makeRequestSync(url: sub, referer: sRef, headers: extraHeaders, userAgent: sUA, timeout: 10),
-                      let (d, _) = try? self.dataSync(r, session: self.prefetchSession) else { return }
-                let t = SourceParser.decodeText(d)
-                let segs = t.components(separatedBy: CharacterSet.newlines)
+        // 后台异步预热：如果是直接含分片的列表，立即并发预取
+        if !directSegments.isEmpty {
+            schedulePrefetch(sessionToken: token, segmentURLs: directSegments, center: 0)
+        } else if let firstSub = subPlaylists.first {
+            // master 列表：后台先拉第一个子列表并提前把它的分片加入预取（不等 VLC 来拉才拉）
+            let sToken = token
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self, let req = self.makeRequest(url: firstSub, referer: referer, ua: ua, headers: extra, timeout: 12),
+                      let (d, _) = self.fetchDataSync(req, session: self.prefetchSession) else { return }
+                let subText = SourceParser.decodeText(d)
+                let subFinal = firstSub
+                let segs = subText.components(separatedBy: CharacterSet.newlines)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-                    .compactMap { self.absoluteURL($0, base: sub) }
+                    .compactMap { self.absoluteURL($0, base: subFinal) }
                 if !segs.isEmpty {
-                    self.schedulePrefetch(sessionToken: sToken, segmentURLs: segs, centerIndex: 0)
+                    self.schedulePrefetch(sessionToken: sToken, segmentURLs: segs, center: 0)
                 }
             }
         }
 
-        let bodyData = outLines.joined(separator: "\n").data(using: .utf8) ?? Data()
-        if method == "HEAD" {
-            var head = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
-            if let h = head.data(using: .utf8) { _ = writeAll(client, h) }
-        } else {
-            writeSimpleResponse(client, status: "200 OK", body: bodyData, contentType: "application/vnd.apple.mpegurl")
-        }
+        let body = Data(out.joined(separator: "\n").utf8)
+        writeResponse(client, status: "200 OK", body: body, contentType: "application/vnd.apple.mpegurl", keepAlive: method != "HEAD")
+    }
+
+    private func makeProxyPath(for absURL: String, token: String, isPlaylist: Bool) -> String {
+        let b64 = Data(absURL.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "http://127.0.0.1:\(port)/u/\(b64)?sid=\(token)&k=\(isPlaylist ? "list" : "seg")"
+    }
+
+    private func decodeBase64URL(_ s: String) -> String? {
+        var b64 = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64.append("=") }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private func absoluteURL(_ str: String, base: String) -> String? {
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return trimmed }
         if trimmed.hasPrefix("//") { return "https:" + trimmed }
-        guard let url = URL(string: trimmed, relativeTo: URL(string: base)) else { return nil }
-        return url.absoluteString
+        return URL(string: trimmed, relativeTo: URL(string: base))?.absoluteString
     }
 
-    // MARK: - 分片下载 / 缓存 / 纯异步并发预取（无阻塞线程、单飞合并下载）
+    // MARK: - 分片请求处理（同步阻塞当前 GCD 连接线程，写完再返回关闭，绝不提前关 socket）
 
-    private let engineLock = NSLock()
-    /// 单飞下载表：正在下载的 segmentURL -> 等待该分片的回调列表（前景 VLC 请求优先级最高）
-    private var inflightDownloads: [String: [((Data?, Bool) -> Void)]] = [:]
-    /// 正在运行的后台预取下载数（上限 8）
-    private var activePrefetchCount = 0
-    private let maxPrefetchConcurrency = 8
-    /// 待预取队列（FIFO，每次 seek 窗口重排优先级）
-    private var prefetchQueue: [(segURL: String, sessionToken: String)] = []
-    /// 预取元数据（referer / ua / headers）
-    private var sessionMeta: [String: (referer: String?, ua: String, headers: [String: String])] = [:]
-    /// 各会话的分片列表与预取中心
-    private var sessionPlaylist: [String: [String]] = [:]
-    private var sessionCenter: [String: Int] = [:]
+    private func handleSegment(client: Int32, method: String, token: String, segURL: String) {
+        // 更新预取中心到当前请求的分片（快进/定位跟手）
+        notifyPlaybackPosition(token: token, segURL: segURL)
+
+        stateLock.lock()
+        let sess = sessions[token]
+        stateLock.unlock()
+        let referer = sess?.referer
+        let ua = sess?.userAgent ?? HTTPClient.desktopUserAgent
+        let extra = sess?.headers ?? [:]
+
+        let fileURL = cacheFileURL(for: segURL)
+        // 1) 缓存命中：直接同步回文件内容（毫秒级），同时推进预取队列不断档
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+            touchCache(fileURL.lastPathComponent)
+            schedulePrefetchNextWindow(token: token, aroundSeg: segURL)
+            writeResponse(client, status: "200 OK", body: method == "HEAD" ? Data() : data, contentType: contentTypeForRaw(url: segURL), keepAlive: true)
+            return
+        }
+
+        // 2) 未命中：同步下载该片（在该连接的 GCD 后台线程上等待，下载完写入并落缓存）
+        // 注意：不使用前台/预取共享异步锁，保证每个 VLC 连接互不阻塞，各自独立拉片
+        guard let req = makeRequest(url: segURL, referer: referer, ua: ua, headers: extra, timeout: 18),
+              let (data, resp) = fetchDataSync(req, session: foregroundSession) else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data(), contentType: "text/plain", keepAlive: false)
+            return
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code), !data.isEmpty else {
+            writeResponse(client, status: "502 Bad Gateway", body: Data(), contentType: "text/plain", keepAlive: false)
+            return
+        }
+        // 写磁盘缓存
+        let destURL = fileURL
+        try? data.write(to: destURL, options: .atomic)
+        touchCache(destURL.lastPathComponent)
+        schedulePrefetchNextWindow(token: token, aroundSeg: segURL)
+        writeResponse(client, status: "200 OK", body: method == "HEAD" ? Data() : data, contentType: contentTypeForRaw(url: segURL), keepAlive: true)
+    }
+
+    private func contentTypeForRaw(url: String) -> String {
+        let p = url.split(separator: "?").first.map(String.init)?.lowercased() ?? ""
+        if p.hasSuffix(".m4s") || p.hasSuffix(".mp4") || p.hasSuffix(".cmfv") { return "video/mp4" }
+        if p.hasSuffix(".key") || !p.hasSuffix(".ts") { return "application/octet-stream" }
+        return "video/mp2t"
+    }
+
+    private func schedulePrefetchNextWindow(token: String, aroundSeg: String) {
+        cacheLock.lock()
+        guard let list = prefetchList[token], let idx = list.firstIndex(of: aroundSeg) else {
+            cacheLock.unlock()
+            return
+        }
+        // 补充未来窗口未在队列里的分片（保持队列始终有约 20 片储备）
+        let endF = min(list.count, idx + 16)
+        var added: [String] = []
+        if idx < endF {
+            for u in list[idx..<endF] where !prefetchPending.contains(u) {
+                added.append(u)
+            }
+        }
+        if !added.isEmpty {
+            if token != prefetchActiveToken {
+                prefetchActiveToken = token
+                prefetchPending.removeAll { list.contains($0) }
+                prefetchPending = added + prefetchPending
+            } else {
+                prefetchPending.append(contentsOf: added)
+            }
+        }
+        cacheLock.unlock()
+        drainPrefetchQueue()
+    }
+
+    // MARK: - 后台异步预取（纯 URLSession 回调驱动，零 Semaphore、零阻塞 GCD 线程）
+
+    private func schedulePrefetch(sessionToken: String, segmentURLs: [String], center: Int) {
+        guard !segmentURLs.isEmpty else { return }
+        let c = max(0, min(center, segmentURLs.count - 1))
+        stateLock.lock()
+        let sess = sessions[sessionToken]
+        stateLock.unlock()
+
+        cacheLock.lock()
+        prefetchMeta[sessionToken] = (referer: sess?.referer, ua: sess?.userAgent ?? HTTPClient.desktopUserAgent, headers: sess?.headers ?? [:])
+        // 非首次拉取列表时保留当前播放中心（VLC 周期性刷新 m3u8 时绝不把预取中心重置回第 0 片！）
+        let effectiveCenter: Int
+        if let existing = prefetchList[sessionToken], !existing.isEmpty, let prevCenter = prefetchCenter[sessionToken] {
+            effectiveCenter = max(0, min(prevCenter, segmentURLs.count - 1))
+        } else {
+            effectiveCenter = c
+        }
+        prefetchList[sessionToken] = segmentURLs
+        prefetchCenter[sessionToken] = effectiveCenter
+        // 如果这是当前主播放会话，更新预取队列
+        if prefetchActiveToken.isEmpty || prefetchActiveToken == sessionToken || prefetchActiveCount < 3 {
+            prefetchActiveToken = sessionToken
+            var win: [String] = []
+            let endF = min(segmentURLs.count, effectiveCenter + 18)
+            if effectiveCenter < endF { win.append(contentsOf: segmentURLs[effectiveCenter..<endF]) }
+            let startB = max(0, effectiveCenter - 4)
+            if startB < effectiveCenter { win.append(contentsOf: segmentURLs[startB..<effectiveCenter].reversed()) }
+            var merged = win
+            for old in prefetchPending where !win.contains(old) {
+                merged.append(old)
+            }
+            prefetchPending = Array(merged.prefix(80))
+        }
+        cacheLock.unlock()
+        drainPrefetchQueue()
+    }
+
+    private func notifyPlaybackPosition(token: String, segURL: String) {
+        cacheLock.lock()
+        guard let list = prefetchList[token], let idx = list.firstIndex(of: segURL) else {
+            cacheLock.unlock()
+            return
+        }
+        prefetchCenter[token] = idx
+        // 若是当前活跃会话且位置变了，重排待拉队列到新位置附近
+        if token == prefetchActiveToken {
+            var win: [String] = []
+            let endF = min(list.count, idx + 16)
+            if idx < endF { win.append(contentsOf: list[idx..<endF]) }
+            let startB = max(0, idx - 3)
+            if startB < idx { win.append(contentsOf: list[startB..<idx].reversed()) }
+            prefetchPending.removeAll { list.contains($0) } // 移除旧列表里的项，换成新窗口置顶
+            prefetchPending = win + prefetchPending
+        }
+        cacheLock.unlock()
+        drainPrefetchQueue()
+    }
+
+    private func drainPrefetchQueue() {
+        while true {
+            cacheLock.lock()
+            guard prefetchActiveCount < maxPrefetchInflight, !prefetchPending.isEmpty else {
+                cacheLock.unlock()
+                return
+            }
+            var nextURL: String?
+            var nextToken: String = ""
+            // 循环弹出直到找到一个未缓存且未在下载的
+            while !prefetchPending.isEmpty {
+                let u = prefetchPending.removeFirst()
+                if prefetchInflightURLs.contains(u) { continue }
+                if FileManager.default.fileExists(atPath: cacheFileURL(for: u).path) { continue }
+                nextURL = u
+                // 找到这个 URL 属于哪个会话的 meta（主用 prefetchActiveToken，找不到就遍历最近会话）
+                nextToken = prefetchActiveToken
+                if prefetchMeta[nextToken] == nil {
+                    nextToken = prefetchMeta.keys.first ?? ""
+                }
+                break
+            }
+            guard let url = nextURL else {
+                cacheLock.unlock()
+                return
+            }
+            prefetchActiveCount += 1
+            prefetchInflightURLs.insert(url)
+            let meta = prefetchMeta[nextToken]
+            cacheLock.unlock()
+
+            guard let req = makeRequest(url: url, referer: meta?.referer, ua: meta?.ua, headers: meta?.headers ?? [:], timeout: 18) else {
+                prefetchTaskDone(url: url)
+                continue
+            }
+            let task = prefetchSession.dataTask(with: req) { [weak self] data, resp, _ in
+                guard let self else { return }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code), let d = data, !d.isEmpty {
+                    let dest = self.cacheFileURL(for: url)
+                    try? d.write(to: dest, options: .atomic)
+                    self.touchCache(dest.lastPathComponent)
+                    self.evictCacheIfNeeded()
+                }
+                self.prefetchTaskDone(url: url)
+            }
+            task.resume()
+        }
+    }
+
+    private func prefetchTaskDone(url: String) {
+        cacheLock.lock()
+        prefetchActiveCount -= 1
+        prefetchInflightURLs.remove(url)
+        cacheLock.unlock()
+        drainPrefetchQueue()
+    }
+
+    // MARK: - 缓存与工具
 
     private func cacheFileURL(for segURL: String) -> URL {
-        let h = FNV1aHash.hash(segURL)
-        return cacheDir.appendingPathComponent("\(h).ts")
+        cacheDir.appendingPathComponent("\(fnv1a(segURL)).ts")
     }
 
-    private func serveSegment(client: Int32, method: String, sessionToken: String, segmentURL: String, rangeHeader: String?, fallbackSession: Session?) {
-        // 每次 VLC 请求分片（代表当前播放位置），立即更新预取窗口中心
-        notifyPlaybackPosition(sessionToken: sessionToken, segmentURL: segmentURL)
-
-        let fileURL = cacheFileURL(for: segmentURL)
-        let key = fileURL.lastPathComponent
-        touchCache(key)
-
-        // 1) 磁盘缓存命中：立即切片回给 VLC
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-           let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0,
-           let fh = try? FileHandle(forReadingFrom: fileURL) {
-            defer { try? fh.close() }
-            let (status, offset, length, extra) = computeRange(size: size, rangeHeader: rangeHeader)
-            do {
-                try fh.seek(toOffset: UInt64(offset))
-                let data = fh.readData(ofLength: Int(length))
-                writeSimpleResponse(client, status: status, body: data, contentType: "video/mp2t", extraHeaders: extra)
-            } catch {
-                writeSimpleResponse(client, status: "500 Internal Server Error", body: Data())
-            }
-            return
-        }
-
-        // 2) 未命中缓存：合并到单飞下载（若预取已在下载这片则直接共享，不重复发请求）
-        let referer = fallbackSession?.referer
-        let ua = fallbackSession?.userAgent ?? HTTPClient.desktopUserAgent
-        let extraHeaders = fallbackSession?.headers ?? [:]
-
-        // 若客户端指定了非整片 Range，直接透传（避免切片错位）
-        if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes="),
-           rangeHeader.trimmingCharacters(in: .whitespaces) != "bytes=0-" {
-            guard let req = makeRequestSync(url: segmentURL, referer: referer, headers: extraHeaders, userAgent: ua, timeout: 15) else {
-                writeSimpleResponse(client, status: "502 Bad Gateway", body: Data())
-                return
-            }
-            var fetchReq = req
-            fetchReq.setValue(rangeHeader, forHTTPHeaderField: "Range")
-            guard let (data, resp) = try? dataSync(fetchReq) else {
-                writeSimpleResponse(client, status: "502 Bad Gateway", body: Data())
-                return
-            }
-            let http = resp as? HTTPURLResponse
-            let code = http?.statusCode ?? 200
-            if code == 206 {
-                var extra: [String] = []
-                if let cr = http?.value(forHTTPHeaderField: "Content-Range") { extra.append("Content-Range: \(cr)") }
-                writeSimpleResponse(client, status: "206 Partial Content", body: data, contentType: "video/mp2t", extraHeaders: extra)
-            } else {
-                writeSimpleResponse(client, status: "200 OK", body: data, contentType: "video/mp2t")
-            }
-            return
-        }
-
-        // 纯异步等待下载结果：回调里直接写 socket 回 VLC（绝不占线程 sleep/wait）
-        fetchSegmentShared(url: segmentURL, referer: referer, ua: ua, headers: extraHeaders, isPrefetch: false, priorityFront: true) { [weak self] data, _ in
-            guard let self else { return }
-            guard let data, !data.isEmpty else {
-                self.writeSimpleResponse(client, status: "502 Bad Gateway", body: Data())
-                return
-            }
-            self.writeSimpleResponse(client, status: "200 OK", body: data, contentType: "video/mp2t")
-        }
-    }
-
-    private func computeRange(size: Int64, rangeHeader: String?) -> (String, Int64, Int64, [String]) {
-        guard let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=") else {
-            return ("200 OK", 0, size, [])
-        }
-        let spec = rangeHeader.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-        guard let first = spec.first, let start = Int64(first) else {
-            return ("200 OK", 0, size, [])
-        }
-        var end = size - 1
-        if spec.count > 1, let e = Int64(spec[1]) { end = min(e, size - 1) }
-        if start >= size || start > end {
-            return ("416 Requested Range Not Satisfiable", 0, 0, ["Content-Range: bytes */\(size)"])
-        }
-        return ("206 Partial Content", start, end - start + 1, ["Content-Range: bytes \(start)-\(end)/\(size)"])
+    private func fnv1a(_ s: String) -> String {
+        var h: UInt64 = 14695981039346656037
+        for b in s.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
+        return String(h, radix: 16)
     }
 
     private func touchCache(_ name: String) {
         cacheLock.lock()
-        accessLog[name] = Date().timeIntervalSince1970
+        let path = cacheDir.appendingPathComponent(name)
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
         cacheLock.unlock()
-    }
-
-    /// 播放位置推进 / seek 定位：把预取窗口中心移动到这里，并优先预取后续 20 片 + 前 5 片
-    private func schedulePrefetch(sessionToken: String, segmentURLs: [String], centerIndex: Int) {
-        guard !segmentURLs.isEmpty else { return }
-        lock.lock()
-        let sess = sessions[sessionToken]
-        lock.unlock()
-        let ua = sess?.userAgent ?? HTTPClient.desktopUserAgent
-        engineLock.lock()
-        sessionMeta[sessionToken] = (referer: sess?.referer, ua: ua, headers: sess?.headers ?? [:])
-        sessionPlaylist[sessionToken] = segmentURLs
-        sessionCenter[sessionToken] = centerIndex
-        engineLock.unlock()
-
-        pumpPrefetchWindow(sessionToken: sessionToken)
-    }
-
-    private func notifyPlaybackPosition(sessionToken: String, segmentURL: String) {
-        engineLock.lock()
-        guard let list = sessionPlaylist[sessionToken], let idx = list.firstIndex(of: segmentURL) else {
-            engineLock.unlock()
-            return
-        }
-        let oldCenter = sessionCenter[sessionToken] ?? 0
-        sessionCenter[sessionToken] = idx
-        engineLock.unlock()
-
-        // 快进/大跳（或向前推进了多片）：重排预取窗口，取消还没开始的旧窗口远处分片
-        if abs(idx - oldCenter) >= 2 {
-            pumpPrefetchWindow(sessionToken: sessionToken, rebuildQueue: true)
-        }
-    }
-
-    private func pumpPrefetchWindow(sessionToken: String, rebuildQueue: Bool = false) {
-        engineLock.lock()
-        guard let list = sessionPlaylist[sessionToken], !list.isEmpty else {
-            engineLock.unlock()
-            return
-        }
-        let center = max(0, min(sessionCenter[sessionToken] ?? 0, list.count - 1))
-
-        var orderedTargets: [String] = []
-        let fwdEnd = min(list.count, center + 20)
-        if center < fwdEnd { orderedTargets.append(contentsOf: list[center..<fwdEnd]) }
-        let backStart = max(0, center - 5)
-        if backStart < center { orderedTargets.append(contentsOf: list[backStart..<center].reversed()) }
-
-        if rebuildQueue {
-            // 清理属于本 session 且不在新窗口内的排队项（不影响已在下载的）
-            let keepSet = Set(orderedTargets)
-            prefetchQueue.removeAll { $0.sessionToken == sessionToken && !keepSet.contains($0.segURL) }
-        }
-        for seg in orderedTargets {
-            // 已排队的不重复加入
-            if !prefetchQueue.contains(where: { $0.segURL == seg && $0.sessionToken == sessionToken }) {
-                prefetchQueue.append((segURL: seg, sessionToken: sessionToken))
-            }
-        }
-        engineLock.unlock()
-
-        startPrefetchSlots()
-    }
-
-    private func startPrefetchSlots() {
-        while true {
-            engineLock.lock()
-            guard activePrefetchCount < maxPrefetchConcurrency, !prefetchQueue.isEmpty else {
-                engineLock.unlock()
-                return
-            }
-            // 挑出下一个未缓存且未在下载的项
-            var selected: (segURL: String, sessionToken: String)?
-            while !prefetchQueue.isEmpty {
-                let candidate = prefetchQueue.removeFirst()
-                let path = cacheFileURL(for: candidate.segURL).path
-                if FileManager.default.fileExists(atPath: path) { continue }
-                if inflightDownloads[candidate.segURL] != nil { continue }
-                selected = candidate
-                break
-            }
-            guard let item = selected else {
-                engineLock.unlock()
-                return
-            }
-            activePrefetchCount += 1
-            let meta = sessionMeta[item.sessionToken]
-            engineLock.unlock()
-
-            fetchSegmentShared(
-                url: item.segURL,
-                referer: meta?.referer,
-                ua: meta?.ua ?? HTTPClient.desktopUserAgent,
-                headers: meta?.headers ?? [:],
-                isPrefetch: true,
-                priorityFront: false
-            ) { [weak self] _, _ in
-                guard let self else { return }
-                self.engineLock.lock()
-                self.activePrefetchCount -= 1
-                self.engineLock.unlock()
-                self.startPrefetchSlots()
-            }
-        }
-    }
-
-    /// 单飞共享下载：同一 URL 无论前台 VLC 还是后台预取同时来，只发一次 HTTP 请求，结果一起回调并写缓存
-    private func fetchSegmentShared(url: String, referer: String?, ua: String, headers: [String: String],
-                                    isPrefetch: Bool, priorityFront: Bool, completion: @escaping (Data?, Bool) -> Void) {
-        let path = cacheFileURL(for: url).path
-        // 再次查缓存（极小竞态窗口）
-        if FileManager.default.fileExists(atPath: path), let d = try? Data(contentsOf: URL(fileURLWithPath: path)), !d.isEmpty {
-            completion(d, true)
-            return
-        }
-
-        engineLock.lock()
-        if var callbacks = inflightDownloads[url] {
-            if priorityFront {
-                callbacks.insert(completion, at: 0)
-            } else {
-                callbacks.append(completion)
-            }
-            inflightDownloads[url] = callbacks
-            engineLock.unlock()
-            return
-        }
-        inflightDownloads[url] = [completion]
-        engineLock.unlock()
-
-        guard let req = makeRequestSync(url: url, referer: referer, headers: headers, userAgent: ua, timeout: 18) else {
-            finishSharedDownload(url: url, data: nil, status: 0)
-            return
-        }
-        // 后台预取用独立 prefetchSession；前台 VLC 急需分片用 foregroundSession（不抢连接）
-        let urlSession = isPrefetch ? prefetchSession : foregroundSession
-        let task = urlSession.dataTask(with: req) { [weak self] data, resp, _ in
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let validData: Data?
-            if (200..<300).contains(status), let d = data, !d.isEmpty {
-                validData = d
-                if let self { self.saveSegmentData(d, to: self.cacheFileURL(for: url)) }
-            } else {
-                validData = nil
-            }
-            self?.finishSharedDownload(url: url, data: validData, status: status)
-        }
-        task.resume()
-    }
-
-    private func finishSharedDownload(url: String, data: Data?, status: Int) {
-        engineLock.lock()
-        let callbacks = inflightDownloads.removeValue(forKey: url) ?? []
-        engineLock.unlock()
-        let ok = (200..<300).contains(status)
-        for cb in callbacks { cb(data, ok) }
-    }
-
-    private func saveSegmentData(_ data: Data, to url: URL) {
-        let tmp = url.appendingPathExtension("tmp\(arc4random())")
-        do {
-            try data.write(to: tmp)
-            try? FileManager.default.removeItem(at: url)
-            try FileManager.default.moveItem(at: tmp, to: url)
-        } catch {
-            try? FileManager.default.removeItem(at: tmp)
-            return
-        }
-        touchCache(url.lastPathComponent)
-        evictCacheIfNeeded()
     }
 
     private func evictCacheIfNeeded() {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey, .contentAccessDateKey], options: []) else { return }
-        var entries: [(URL, Int64, TimeInterval)] = []
+        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: []) else { return }
+        var items: [(URL, Int64, TimeInterval)] = []
         var total: Int64 = 0
         for f in files where f.pathExtension == "ts" {
-            let v = try? f.resourceValues(forKeys: [.fileSizeKey, .contentAccessDateKey])
+            let v = try? f.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let sz = Int64(v?.fileSize ?? 0)
-            let at = v?.contentAccessDate?.timeIntervalSince1970 ?? 0
-            entries.append((f, sz, at))
             total += sz
+            items.append((f, sz, v?.contentModificationDate?.timeIntervalSince1970 ?? 0))
         }
         guard total > maxCacheBytes else { return }
-        entries.sort { $0.2 < $1.2 }
-        for (f, sz, _) in entries {
+        items.sort { $0.2 < $1.2 }
+        for (f, sz, _) in items {
             try? FileManager.default.removeItem(at: f)
             total -= sz
             if total <= maxCacheBytes / 2 { break }
         }
     }
 
-    // MARK: - HTTP 工具
-
-    private func makeRequestSync(url: String, referer: String?, headers: [String: String] = [:], userAgent: String? = nil, timeout: TimeInterval) -> URLRequest? {
+    private func makeRequest(url: String, referer: String?, ua: String?, headers: [String: String], timeout: TimeInterval) -> URLRequest? {
         guard let u = URL(string: url) else { return nil }
         var req = URLRequest(url: u)
         req.timeoutInterval = timeout
-        let ua = (userAgent?.isEmpty == false ? userAgent! : HTTPClient.desktopUserAgent)
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue((ua?.isEmpty == false ? ua! : HTTPClient.desktopUserAgent), forHTTPHeaderField: "User-Agent")
         if let referer, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
-        } else {
-            // 自动同源 Referer 兜底防盗链
-            if let scheme = u.scheme, let host = u.host {
-                req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
-            }
+        } else if let scheme = u.scheme, let host = u.host {
+            req.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
         }
         for (k, v) in headers {
-            if k.caseInsensitiveCompare("User-Agent") == .orderedSame || k.caseInsensitiveCompare("Referer") == .orderedSame { continue }
+            let kl = k.lowercased()
+            if kl == "user-agent" || kl == "referer" { continue }
             req.setValue(v, forHTTPHeaderField: k)
         }
         return req
     }
 
-    private func dataSync(_ request: URLRequest, session: URLSession? = nil) throws -> (Data, URLResponse) {
+    private func fetchDataSync(_ request: URLRequest, session: URLSession? = nil) -> (Data, URLResponse)? {
         let sem = DispatchSemaphore(value: 0)
-        let box = ResultBox()
-        let task = (session ?? foregroundSession).dataTask(with: request) { data, resp, err in
-            box.set(data: data, response: resp, error: err)
+        var resultData: Data?
+        var resultResp: URLResponse?
+        let s = session ?? foregroundSession
+        let task = s.dataTask(with: request) { data, resp, _ in
+            resultData = data
+            resultResp = resp
             sem.signal()
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + request.timeoutInterval + 5)
-        return try box.result()
-    }
-
-    private final class ResultBox: @unchecked Sendable {
-        private var data: Data?
-        private var response: URLResponse?
-        private var error: Error?
-        private let l = NSLock()
-        func set(data: Data?, response: URLResponse?, error: Error?) {
-            l.lock(); defer { l.unlock() }
-            self.data = data; self.response = response; self.error = error
+        let timeout = request.timeoutInterval + 3
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            task.cancel()
+            return nil
         }
-        func result() throws -> (Data, URLResponse) {
-            l.lock(); defer { l.unlock() }
-            if let e = error { throw e }
-            guard let d = data, let r = response else {
-                throw NSError(domain: "LocalHLSProxy", code: -1, userInfo: [NSLocalizedDescriptionKey: "request timeout"])
-            }
-            return (d, r)
-        }
-    }
-}
-
-private final class LockedBox<T>: @unchecked Sendable {
-    var value: T?
-}
-
-private enum FNV1aHash {
-    static func hash(_ s: String) -> String {
-        var h: UInt64 = 14695981039346656037
-        for byte in s.utf8 {
-            h ^= UInt64(byte)
-            h &*= 1099511628211
-        }
-        return String(h, radix: 16)
+        guard let d = resultData, let r = resultResp else { return nil }
+        return (d, r)
     }
 }
