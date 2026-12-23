@@ -1,6 +1,10 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    static let zfloFocusSearchInput = Notification.Name("zfloFocusSearchInput")
+}
+
 /// 搜索页：常驻挂载在 RootView 主内容区（底栏上方），不是 sheet，也不套内层 NavigationStack。
 /// 顶栏为单层自绘：左侧白色玻璃 < 退出圆钮 + 紧邻右侧「搜索」标题；下方紧贴搜索输入框。
 /// 从搜索结果点视频播放时本页保持挂载；退出播放器后回到原来的搜索词、结果与滚动位置。
@@ -51,17 +55,8 @@ struct SearchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
-            searchFieldBar
-
-            Group {
-                if submitted {
-                    resultsPane
-                } else {
-                    panelPane
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            searchTopBar
+            searchContent
         }
         .background(Color.background)
         .contentShape(Rectangle())
@@ -72,48 +67,22 @@ struct SearchView: View {
             history = Database.shared.searchHistory()
         }
         .onDisappear {
-            // 被独立播放器窗口盖住时不会销毁本视图；真正离开搜索页时停止任务
-            if appState.currentTab != .search {
-                suggestTask?.cancel()
-                searchTask?.cancel()
-                searchSeq += 1
-            }
+            handleDisappear()
         }
         .onChange(of: appState.currentTab) { _, tab in
-            if tab != .search {
-                savedScrollY = currentScrollY
-                suggestTask?.cancel()
-                searchTask?.cancel()
-                searchSeq += 1
-                onlineLoading = false
-                dismissKeyboard()
-            } else {
-                history = Database.shared.searchHistory()
-                if let y = savedScrollY {
-                    savedScrollY = nil
-                    DispatchQueue.main.async {
-                        scrollPosition.scrollTo(y: y)
-                    }
-                }
-            }
+            handleTabChange(tab)
         }
         .onChange(of: appState.isPlayerPresented) { _, presented in
-            if presented {
-                if savedScrollY == nil { savedScrollY = currentScrollY }
-                dismissKeyboard()
-            } else if let y = savedScrollY {
-                savedScrollY = nil
-                DispatchQueue.main.async {
-                    scrollPosition.scrollTo(y: y)
-                }
-            }
+            handlePlayerPresented(presented)
         }
         .onChange(of: viewMode) { _, _ in
             recomputeResults()
             scrollPosition.scrollTo(edge: .top)
             currentScrollY = 0
         }
-        .onChange(of: query) { _, _ in onQueryChange() }
+        .onChange(of: query) { _, _ in
+            onQueryChange()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .zfloFocusSearchInput)) { _ in
             searchFocused = true
         }
@@ -127,10 +96,8 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - 顶栏（单层：退出按钮 + 右侧紧邻「搜索」标题，上下居中严格对齐）
-
-    private var topBar: some View {
-        HStack(spacing: 12) {
+    private var searchTopBar: some View {
+        HStack(spacing: 10) {
             Button {
                 closeSearch()
             } label: {
@@ -144,63 +111,114 @@ struct SearchView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("退出搜索")
 
-            Text("搜索")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(.textPrimary)
+            searchInputField
 
-            Spacer()
+            Button {
+                runSearch()
+            } label: {
+                Text("搜索")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(searchButtonColor)
+                    .frame(minWidth: 48)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         .frame(height: 44)
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
     }
 
-    /// 自绘搜索输入框：不再使用 .searchable 导航栏抽屉，避免系统再生成一排导航栏/返回按钮
-    private var searchFieldBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.textSecondary)
-                TextField("搜索本地视频与所有片源…", text: $query)
-                    .font(.system(size: 15))
-                    .foregroundColor(.textPrimary)
-                    .focused($searchFocused)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.search)
-                    .onSubmit { runSearch() }
+    private var searchButtonColor: Color {
+        query.trimmingCharacters(in: .whitespaces).isEmpty ? .textTertiary : .accent
+    }
 
-                if !query.isEmpty {
-                    Button {
-                        clearQuery()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundColor(.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索词")
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .glassEffect(.regular, in: .capsule)
-
-            if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                EmptyView()
+    @ViewBuilder
+    private var searchContent: some View {
+        Group {
+            if submitted {
+                resultsPane
             } else {
-                Button("搜索") {
-                    runSearch()
-                }
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(.accent)
-                .buttonStyle(.plain)
+                panelPane
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func handleDisappear() {
+        if appState.currentTab != .search {
+            suggestTask?.cancel()
+            searchTask?.cancel()
+            searchSeq += 1
+        }
+    }
+
+    private func handleTabChange(_ tab: AppTab) {
+        if tab != .search {
+            savedScrollY = currentScrollY
+            suggestTask?.cancel()
+            searchTask?.cancel()
+            searchSeq += 1
+            onlineLoading = false
+            dismissKeyboard()
+        } else {
+            history = Database.shared.searchHistory()
+            if let y = savedScrollY {
+                savedScrollY = nil
+                DispatchQueue.main.async {
+                    scrollPosition.scrollTo(y: y)
+                }
+            }
+        }
+    }
+
+    private func handlePlayerPresented(_ presented: Bool) {
+        if presented {
+            if savedScrollY == nil { savedScrollY = currentScrollY }
+            dismissKeyboard()
+        } else if let y = savedScrollY {
+            savedScrollY = nil
+            DispatchQueue.main.async {
+                scrollPosition.scrollTo(y: y)
+            }
+        }
+    }
+
+    // MARK: - 搜索输入框（与返回按钮同一行上下对齐）
+
+    private var searchInputField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(.textSecondary)
+            TextField("搜索本地视频与所有片源…", text: $query)
+                .font(.system(size: 15))
+                .foregroundColor(.textPrimary)
+                .focused($searchFocused)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .onSubmit { runSearch() }
+
+            if !query.isEmpty {
+                Button {
+                    clearQuery()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundColor(.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索词")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .frame(maxWidth: .infinity)
+        .glassEffect(.regular, in: .capsule)
     }
 
     // MARK: - 面板层（历史 / 建议）

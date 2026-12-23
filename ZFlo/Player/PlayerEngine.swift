@@ -110,24 +110,33 @@ final class PlayerEngine: NSObject, ObservableObject {
 
         errorMessage = nil
         isPlaying = false
-        isBuffering = true
         isEnded = false
-        currentTime = 0
+        let resumeAt = fromStart ? 0 : max(0, resume)
+        // 如果有历史进度，UI 时间直接定位到续播点，避免先显示 00:00 再跳变
+        currentTime = resumeAt
         duration = 0
         hasStartedPlaying = false
         pendingSeek = nil
+        pendingStart = 0
         lastSaveDate = Date()
+        setBuffering(true, delayShow: false) // 首次打开立即显示加载提示
 
         let media = VLCMedia(url: url)
         // VLCKit 的媒体选项必须带前导冒号，否则会被当成 MRL 附加项而不是 libvlc 选项
         media.addOption(":avcodec-hw=videotoolbox")
-        // 源视频控制延迟主要来自 1.5s 的网络缓冲：降到 600ms，兼顾流畅与跟手
+        // 网络缓存设 1200ms 平衡首屏起播速度与快进缓冲（600ms 太小导致快进必触发 buffering 闪屏）
         let isNetwork = url.scheme?.hasPrefix("http") == true || url.scheme?.hasPrefix("rtmp") == true
-        media.addOption(":network-caching=\(isNetwork ? 600 : 300)")
-        media.addOption(":live-caching=600")
+        media.addOption(":network-caching=\(isNetwork ? 1200 : 300)")
+        media.addOption(":live-caching=800")
         media.addOption(":rtsp-timeout=10000")
         media.addOption(":http-reconnect=true")
-        media.addOption(":adaptive-logic=highest")
+        // 注意：去掉 :adaptive-logic=highest（强制最高清晰度会让 HLS 每次起播/切流去拉超大分片导致加载极慢），改用默认自适应
+        // 关键提速：用 VLC 原生 :start-time 在打开流时直接定位到续播点，
+        // 不再「从 0 秒起播 → 拉流缓冲 → 再 seek 跳一次」，省掉整次二次加载。
+        if resumeAt > 0 {
+            media.addOption(String(format: ":start-time=%.2f", resumeAt))
+            pendingStart = resumeAt
+        }
         if let referer, !referer.isEmpty {
             media.addOption(":http-referrer=\(referer)")
         }
@@ -136,7 +145,6 @@ final class PlayerEngine: NSObject, ObservableObject {
         media.addOption(":http-user-agent=\(ua)")
 
         mediaPlayer.media = media
-        pendingStart = fromStart ? 0 : max(0, resume)
         mediaPlayer.play()
 
         // 打开/缓冲超时保护：VLCKit 对 403/网络不可达有时不会进入 error 状态
@@ -234,7 +242,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             pendingStart = stoppedAt
         }
         isEnded = false
-        isBuffering = true
+        setBuffering(true, delayShow: true)
         // 乐观更新播放图标（配合 resumeWatchdog 超时对账，避免永远停在假播放态）
         isPlaying = true
         scheduleResumeWatchdog()
@@ -260,12 +268,44 @@ final class PlayerEngine: NSObject, ObservableObject {
         target = min(target, Double(Int32.max - 1000) / 1000.0)
         guard target.isFinite else { return }
 
-        // 暂停时 seek 也要清掉恢复播放后的额外跳动
+        // 连续拖动/连续点快进时重置上次未完成 seek 的起点为当前显示时间，保证方向判断正确
         pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
         isEnded = false
         setCurrentTime(target)
-        mediaPlayer.time = makeVLCTime(target)
+        // 暂停态 seek 时不要触发 loading 菊花闪烁（VLC 解出一帧会进 paused）
+        if userPaused || !isPlaying {
+            mediaPlayer.time = makeVLCTime(target)
+        } else {
+            mediaPlayer.time = makeVLCTime(target)
+        }
         onSeek?(target)
+    }
+
+    // MARK: - 缓冲菊花防闪烁（仅在持续缓冲 > 0.6 秒且正在播放时才显示）
+
+    private var showLoadingWork: DispatchWorkItem?
+
+    private func setBuffering(_ buffering: Bool, delayShow: Bool) {
+        showLoadingWork?.cancel()
+        showLoadingWork = nil
+        if !buffering {
+            if isBuffering { isBuffering = false }
+            return
+        }
+        guard !userPaused else { return }
+        if isBuffering { return }
+        // 只有已经起播过的流（快进/网络抖动缓冲）才延迟 0.6 秒显示；首次打开立即显示
+        if delayShow && hasStartedPlaying {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.userPaused, !self.mediaPlayer.isPlaying else { return }
+                // 确认此刻 VLC 仍处于非播放状态才亮菊花
+                self.isBuffering = true
+            }
+            showLoadingWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        } else {
+            isBuffering = true
+        }
     }
 
     /// 秒 → VLCTime（毫秒），夹紧到 Int32 范围避免浮点舍入导致 Int32 转换 trap
@@ -524,13 +564,15 @@ final class PlayerEngine: NSObject, ObservableObject {
 
         if mediaPlayer.isPlaying, !userPaused {
             if !isPlaying { isPlaying = true }
-            if isBuffering { isBuffering = false }
+            if isBuffering { setBuffering(false, delayShow: false) }
             hasStartedPlaying = true
             isStarting = false
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                seek(to: target)
+                if abs(vlcCurrentSeconds() - target) > 3 {
+                    seek(to: target)
+                }
             }
         } else if userPaused && mediaPlayer.isPlaying {
             // 用户刚点了暂停，VLC 底层还在播放：再补一次强制暂停确保画面真正停住
@@ -556,6 +598,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
     }
 
+    private func vlcCurrentSeconds() -> Double {
+        Double(mediaPlayer.time.intValue) / 1000.0
+    }
+
     /// 用 VLC 缓存时间刷新 currentTime；seek 未结算期间保持目标值。
     private func refreshTime() {
         guard mediaPlayer.media != nil else { return }
@@ -576,23 +622,13 @@ final class PlayerEngine: NSObject, ObservableObject {
                 // VLC 已到达目标附近：结算
                 pendingSeek = nil
                 setCurrentTime(vlcTime)
-            } else if !mediaPlayer.isPlaying && !isEnded {
+            } else if userPaused || mediaPlayer.state == .paused {
                 // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
                 setCurrentTime(pending.target)
-            } else if Date().timeIntervalSince(pending.issuedAt) > 1.6 {
-                if pending.retries < 1 {
-                    // VLC 偶尔会吞掉一次 seek（网络流缓冲期），快速补发一次（1.6s 而非 2.5s）
-                    var retry = pending
-                    retry.retries += 1
-                    retry.issuedAt = Date()
-                    pendingSeek = retry
-                    mediaPlayer.time = makeVLCTime(retry.target)
-                    setCurrentTime(retry.target)
-                } else {
-                    // 仍不到位：接受 VLC 实际位置，绝不把进度条钉在假目标值上
-                    pendingSeek = nil
-                    setCurrentTime(vlcTime)
-                }
+            } else if Date().timeIntervalSince(pending.issuedAt) > 2.5 {
+                // 超时直接结算到 VLC 真实位置：绝不自动补发 seek（重复 seek 会反复清缓冲，造成「正在加载」连续闪屏）
+                pendingSeek = nil
+                setCurrentTime(vlcTime)
             } else {
                 // 仍在结算窗口内：显示目标值，屏蔽旧位置回读
                 setCurrentTime(pending.target)
@@ -685,16 +721,15 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
         let state = mediaPlayer.state
         switch state {
         case .buffering, .opening:
-            guard !userPaused else { return }
-            isBuffering = true
+            // 快进/网络抖动缓冲延迟 0.6 秒才显示菊花（首次打开立即显示）
+            setBuffering(true, delayShow: true)
         case .playing:
-            // 若是 pause() 前已排队的迟到 .playing 回调，且底层仍在播放，强制再暂停并忽略它
             if userPaused {
                 if mediaPlayer.isPlaying { mediaPlayer.pause() }
                 isPlaying = false
                 return
             }
-            isBuffering = false
+            setBuffering(false, delayShow: false)
             isPlaying = true
             isEnded = false
             hasStartedPlaying = true
@@ -705,16 +740,18 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
             applyVolume()
             applyAspectMode()
             refreshTime()
+            // 原生 :start-time 生效后 VLC 到达的位置已在目标附近（±3s）就不再重复 seek
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                seek(to: target)
+                if abs(vlcCurrentSeconds() - target) > 3 {
+                    seek(to: target)
+                }
             }
         case .paused:
-            // userPaused 只由用户主动 pause() 写入：resume() 后迟到的旧 .paused 绝不反写 userPaused，
-            // 否则快速连点「暂停→播放」会被迟到的 .paused 再次拉回暂停！
+            setBuffering(false, delayShow: false)
+            // userPaused 只由用户主动 pause() 写入：resume() 后迟到的旧 .paused 绝不反写 userPaused
             isPlaying = false
-            isBuffering = false
         case .stopped:
             if isStarting || (!userPaused && isPlaying && mediaPlayer.willPlay) { break }
             isPlaying = false

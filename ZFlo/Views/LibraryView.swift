@@ -18,6 +18,7 @@ struct LibraryView: View {
     @State private var showingFolderImport = false
     @State private var errorText: String?
     @State private var sourceReloadWork: DispatchWorkItem?
+    @State private var showingStats = false
 
     enum LibrarySegment: String, CaseIterable {
         case recent = "最近"
@@ -52,6 +53,14 @@ struct LibraryView: View {
             .navigationTitle("媒体库")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showingStats = true
+                    } label: {
+                        Image(systemName: "chart.bar.fill")
+                    }
+                    .accessibilityLabel("统计")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
                         if segment == .all {
@@ -119,6 +128,10 @@ struct LibraryView: View {
             }
             sourceReloadWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+        .fullScreenCover(isPresented: $showingStats) {
+            StatsView(onClose: { showingStats = false })
+                .environmentObject(appState)
         }
     }
 

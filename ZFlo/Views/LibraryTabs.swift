@@ -329,6 +329,8 @@ struct FavoritesView: View {
 
 struct StatsView: View {
     @EnvironmentObject var appState: AppState
+    /// 由 fullScreenCover 弹出时注入关闭动作；未注入时回退切换 currentTab
+    var onClose: (() -> Void)? = nil
     @State private var stats = PlayStatsPayload()
     @State private var topVideos: [(name: String, count: Int, duration: Double)] = []
     @State private var showingSettings = false
@@ -423,6 +425,10 @@ struct StatsView: View {
     }
 
     private func closeStats() {
+        if let onClose {
+            onClose()
+            return
+        }
         let prev = appState.previousTab
         appState.currentTab = (prev == .stats || prev == .search) ? .library : prev
     }

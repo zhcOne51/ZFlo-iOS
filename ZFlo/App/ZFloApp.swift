@@ -40,7 +40,7 @@ final class AppState: ObservableObject {
 
     @Published var currentTab: AppTab = .library {
         didSet {
-            if currentTab != .search, oldValue != .search, currentTab != .stats {
+            if currentTab != .search, oldValue != .search {
                 previousTab = currentTab
             }
         }
@@ -125,7 +125,7 @@ final class AppState: ObservableObject {
 
     func closeSearch() {
         let target = previousTab
-        currentTab = (target == .search) ? .library : target
+        currentTab = (target == .search || target == .stats) ? .library : target
     }
 }
 

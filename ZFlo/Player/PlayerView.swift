@@ -95,6 +95,7 @@ struct PlayerView: View {
 
             if presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
                 loadingView
+                    .zIndex(1)
             }
 
             if let err = presentation.engine.errorMessage {
@@ -110,6 +111,7 @@ struct PlayerView: View {
                     bottomBar
                 }
                 .transition(.opacity)
+                .zIndex(2)
             }
 
             if speedMenuOpen {
@@ -354,17 +356,20 @@ struct PlayerView: View {
     // MARK: - 加载 / 错误
 
     private var loadingView: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             ProgressView()
                 .tint(.white)
-                .scaleEffect(1.3)
-            Text("正在加载…")
-                .font(.system(size: 14))
-                .foregroundColor(.white)
+                .scaleEffect(1.2)
+            Text("加载中…")
+                .font(.system(size: 13))
+                .foregroundColor(.white.opacity(0.9))
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.35))
         .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     private func errorView(_ message: String) -> some View {
