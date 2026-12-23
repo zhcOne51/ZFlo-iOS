@@ -215,7 +215,9 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     private func tmpDir(for task: DownloadTask) -> URL {
-        FileSystem.downloadsDir.appendingPathComponent("\(task.id)-segs", isDirectory: true)
+        // 分片临时目录放进 Library/Caches，避免下载中的 .ts 分片被媒体库当视频扫进「全部」
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return caches.appendingPathComponent("ZFloDownloadSegments/\(task.id)-segs", isDirectory: true)
     }
 
     // MARK: - URL 安全构造

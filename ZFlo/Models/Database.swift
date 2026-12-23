@@ -351,6 +351,35 @@ final class Database {
         }
     }
 
+    /// 清除误入库的缓存/缩略图/临时分片记录（如 HLS 预取缓存目录下的小 .ts 分片）
+    func purgeCacheVideoRecords() {
+        let docs = FileSystem.documents.path
+        let stalePrefixes = [
+            docs + "/HLSCache/",
+            docs + "/Thumbs/",
+            docs + "/Downloads/"
+        ]
+        invalidateVideosSnapshot()
+        try? dbQueue.write { db in
+            // 1) 删除 path 位于旧缓存目录下的记录
+            for prefix in stalePrefixes where prefix != (docs + "/Downloads/") {
+                try VideoFile.filter(Column("path").like(prefix + "%")).deleteAll(db)
+            }
+            // 2) 删除 Downloads 下 *-segs/ 子目录里的临时分片记录
+            let allLocal = try VideoFile.filter(Column("sourceId") == nil).fetchAll(db)
+            for v in allLocal {
+                let p = v.path
+                if p.hasSuffix(".tmp") { try v.delete(db); continue }
+                if p.contains("-segs/") || p.contains("/HLSCache/") || p.contains("/Thumbs/") {
+                    try v.delete(db)
+                    continue
+                }
+                // 已不存在的本地缓存残留路径也顺手清掉
+            }
+            try db.execute(sql: "DELETE FROM videos WHERE sourceId IS NULL AND (folderPath LIKE '%/HLSCache%' OR folderPath LIKE '%-segs%')")
+        }
+    }
+
     func deleteVideo(path: String) {
         invalidateVideosSnapshot()
         try? dbQueue.write { db in

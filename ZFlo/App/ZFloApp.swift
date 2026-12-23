@@ -21,6 +21,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         FileSystem.setup()
         try? Database.shared.migrate()
+        // 清理旧版误存入 Documents 下的 HLS 预取缓存分片目录与数据库脏记录
+        DispatchQueue.global(qos: .utility).async {
+            let oldCache = FileSystem.documents.appendingPathComponent("HLSCache", isDirectory: true)
+            try? FileManager.default.removeItem(at: oldCache)
+            Database.shared.purgeCacheVideoRecords()
+        }
         NowPlayingBridge.shared.setupAudioSession()
         return true
     }

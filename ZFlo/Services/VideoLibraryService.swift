@@ -24,7 +24,7 @@ final class VideoLibraryService {
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey],
-            options: [.skipsHiddenFiles],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
             errorHandler: { _, _ in
                 hadError = true
                 return true
@@ -37,6 +37,25 @@ final class VideoLibraryService {
         let now = Date().timeIntervalSince1970
 
         for case let url as URL in enumerator {
+            // 跳过所有缓存/缩略图/下载临时分片目录（防止 .ts 缓存分片被当成独立视频）
+            let relPath = url.path.replacingOccurrences(of: root.path + "/", with: "")
+            let components = relPath.split(separator: "/")
+            let dirName = (relPath as NSString).deletingLastPathComponent
+            let dirParts = dirName.isEmpty ? [] : dirName.split(separator: "/")
+            if dirParts.contains(where: { comp in
+                comp == "HLSCache" || comp == "Thumbs" || comp.hasSuffix("-segs") || comp.hasPrefix(".")
+            }) {
+                continue
+            }
+            // 若当前项本身就是缓存目录，跳过其子树
+            let lastComp = components.last.map(String.init) ?? ""
+            if lastComp == "HLSCache" || lastComp.hasSuffix("-segs") || lastComp == "Thumbs" {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
             let ext = url.pathExtension.lowercased()
             guard Self.videoExtensions.contains("." + ext) else { continue }
 
@@ -65,6 +84,7 @@ final class VideoLibraryService {
     /// 增量同步：扫描 Media + 已授权文件夹；新文件入库、消失的文件移除。
     /// 无法访问的文件夹（书签失效/未挂载）不会误删已有条目。
     func syncLibrary() {
+        Database.shared.purgeCacheVideoRecords()
         let fm = FileManager.default
         let existing = Database.shared.allVideos().filter { !$0.isSource }
         let existingByPath = Dictionary(uniqueKeysWithValues: existing.map { ($0.path, $0) })

@@ -65,8 +65,15 @@ final class LocalHLSProxy: @unchecked Sendable {
     }()
 
     private init() {
-        cacheDir = FileSystem.thumbsDir.deletingLastPathComponent().appendingPathComponent("HLSCache", isDirectory: true)
+        // 缓存放到系统 Library/Caches 目录（媒体库不扫描这里；旧版误放 Documents/HLSCache 被扫进了「全部」）
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        cacheDir = caches.appendingPathComponent("ZFloHLSCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        // 清理旧版误建在 Documents 下的缓存目录，避免继续被扫描为视频
+        let oldCache = FileSystem.documents.appendingPathComponent("HLSCache", isDirectory: true)
+        if FileManager.default.fileExists(atPath: oldCache.path) {
+            try? FileManager.default.removeItem(at: oldCache)
+        }
         start()
     }
 
