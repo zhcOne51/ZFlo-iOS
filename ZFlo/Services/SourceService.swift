@@ -33,6 +33,22 @@ final class SourceService {
     private let cursorLock = NSLock()
     private let http = HTTPClient.shared
 
+    /// 源解析与批量落库的专用 GCD 串行队列：
+    /// 绝不在 Swift cooperative 线程池里跑大 JSON/M3U 正则解析或同步 SQLite 写事务，
+    /// 避免占满协作池线程导致整个 App（网络回调、播放器控制、Task 调度）随机卡死数秒。
+    private static let workQueue = DispatchQueue(label: "zflo.source.serial.work", qos: .utility)
+
+    private let inFlightLock = NSLock()
+    private var inFlightSources: Set<String> = []
+
+    private func offPool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            Self.workQueue.async {
+                cont.resume(returning: work())
+            }
+        }
+    }
+
     private init() {}
 
     // MARK: - 偏好
@@ -60,7 +76,22 @@ final class SourceService {
 
     @discardableResult
     func refresh(source: SourceItem, force: Bool = false) async -> SourceRefreshResult {
-        guard Database.shared.source(id: source.id) != nil else {
+        inFlightLock.lock()
+        if inFlightSources.contains(source.id) {
+            inFlightLock.unlock()
+            return SourceRefreshResult(sourceId: source.id, itemCount: source.itemCount, updatedAt: source.lastUpdated, success: true)
+        }
+        inFlightSources.insert(source.id)
+        inFlightLock.unlock()
+
+        defer {
+            inFlightLock.lock()
+            inFlightSources.remove(source.id)
+            inFlightLock.unlock()
+        }
+
+        let exists = await offPool { [self] in Database.shared.source(id: source.id) != nil }
+        guard exists else {
             return SourceRefreshResult(sourceId: source.id, success: false, error: "源已被删除")
         }
         if source.isSubscription {
@@ -124,7 +155,7 @@ final class SourceService {
             guard Database.shared.source(id: source.id) != nil else {
                 return missingSourceResult(source.id)
             }
-            let candidates = SourceParser.parseSubscriptionSources(text: body, source: source)
+            let candidates = await offPool { SourceParser.parseSubscriptionSources(text: body, source: source) }
             guard !candidates.isEmpty else {
                 updated.status = "error"
                 updated.lastError = "订阅内容里没有解析到任何源（可能返回空内容、防护页或格式不支持）"
@@ -150,8 +181,13 @@ final class SourceService {
             guard Database.shared.source(id: source.id) != nil else {
                 return missingSourceResult(source.id)
             }
-            let children = syncDerivedSources(subscription: source, candidates: candidates)
-            let derivedCount = Database.shared.sources(originSourceId: source.id).count
+            let derivedResult = await offPool { [self] () -> ([SourceItem], Int) in
+                let list = self.syncDerivedSources(subscription: source, candidates: candidates)
+                let cnt = Database.shared.sources(originSourceId: source.id).count
+                return (list, cnt)
+            }
+            let children = derivedResult.0
+            let derivedCount = derivedResult.1
             updated.status = "active"
             updated.lastUpdated = now
             updated.itemCount = derivedCount
@@ -352,12 +388,38 @@ final class SourceService {
             let looksLikeJSON = trimmedForJSON.hasPrefix("{") || trimmedForJSON.hasPrefix("[") ||
                 lowerHead.hasPrefix("callback(") || lowerHead.hasPrefix("jsonp") ||
                 lowerHead.contains("jsonp")
-            let parsedBodyJSON: Any? = looksLikeJSON ? SourceParser.jsonObject(from: body) : nil
+            // 解析与 JSON 反序列化放到专用 GCD 队列（不占协作池）
+            let parseResult = await offPool { [self] () -> ([VideoFile], Int, Int?, Any?) in
+                let parsedBodyJSON: Any? = looksLikeJSON ? SourceParser.jsonObject(from: body) : nil
+                var localEntries: [VideoFile] = []
+                var localPages = 0
+                var localTotal: Int? = nil
+                var localJSON: Any? = nil
+                if paged {
+                    if let json = parsedBodyJSON {
+                        localJSON = json
+                        localEntries = SourceParser.parseVodJsonObject(json, source: source)
+                        localPages = self.readDeclaredPageCount(json)
+                        localTotal = self.readDeclaredTotal(json)
+                    }
+                } else {
+                    localEntries = SourceParser.parseSourceContent(text: body, source: source, protocolType: protocolType)
+                }
+                if localEntries.isEmpty {
+                    let sniffed = SourceParser.sniffProtocol(text: body, urlHint: source.url)
+                    if sniffed != protocolType {
+                        localEntries = SourceParser.parseSourceContent(text: body, source: source, protocolType: sniffed)
+                    }
+                }
+                return (localEntries, localPages, localTotal, localJSON)
+            }
+            entries = parseResult.0
+            declaredPages = parseResult.1
+            declaredTotal = parseResult.2
+            initialJson = parseResult.3
 
-            // 源清单被误加为点播：先转订阅，避免把源地址当成播放地址。
-            // 若清单里只有自身 URL，则不转换，避免与 refreshSubscription 的自媒体库分支互相递归。
-            if let json = parsedBodyJSON, SourceParser.isSubscriptionPayload(json) {
-                let candidates = SourceParser.parseSubscriptionSources(text: body, source: source)
+            if let json = initialJson, SourceParser.isSubscriptionPayload(json) {
+                let candidates = await offPool { SourceParser.parseSubscriptionSources(text: body, source: source) }
                 if candidates.contains(where: { $0.url != source.url }) {
                     var subscription = source
                     subscription.type = "subscription"
@@ -368,31 +430,10 @@ final class SourceService {
                 }
             }
 
-            if paged {
-                // 采集接口必须是 JSON；解析失败说明是防护页/异常体，不能按 TXT 去抓 HTML 里的链接
-                if let json = parsedBodyJSON {
-                    initialJson = json
-                    entries = SourceParser.parseVodJsonObject(json, source: source)
-                    declaredPages = readDeclaredPageCount(json)
-                    declaredTotal = readDeclaredTotal(json)
-                }
-            } else {
-                entries = SourceParser.parseSourceContent(text: body, source: source, protocolType: protocolType)
-            }
-
-            // 显式协议与正文不符时按正文再解析一次（常见：无后缀地址实际是 TXT/M3U）
-            if entries.isEmpty {
-                let sniffed = SourceParser.sniffProtocol(text: body, urlHint: source.url)
-                if sniffed != protocolType {
-                    entries = SourceParser.parseSourceContent(text: body, source: source, protocolType: sniffed)
-                }
-            }
-
             // TVBox/源清单被误加为点播：自动转成订阅源并同步派生源。
-            // 只对 JSON 正文做此判断，避免把 HTML 防护页里的脚本 URL 当成源清单。
             let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
             if entries.isEmpty, trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[") {
-                let candidates = SourceParser.parseSubscriptionSources(text: body, source: source)
+                let candidates = await offPool { SourceParser.parseSubscriptionSources(text: body, source: source) }
                 if candidates.contains(where: { $0.url != source.url }) {
                     var subscription = source
                     subscription.type = "subscription"
@@ -440,7 +481,7 @@ final class SourceService {
             guard Database.shared.source(id: source.id) != nil else {
                 return missingSourceResult(source.id)
             }
-            let saved = saveEntries(entries, sourceId: source.id, replace: true)
+            let saved = await offPool { [self] in self.saveEntries(entries, sourceId: source.id, replace: true) }
             guard saved else {
                 updated.status = "error"
                 updated.lastError = "条目写入数据库失败"
@@ -549,12 +590,15 @@ final class SourceService {
                                                                headers: source.headers,
                                                                timeout: Self.requestTimeout) else { return nil }
                     guard let json = SourceParser.jsonObject(from: body) else { return nil }
-                    let entries = SourceParser.parseVodJsonObject(json, source: source)
+                    let entries = await self.offPool { SourceParser.parseVodJsonObject(json, source: source) }
                     return (entries, self.readDeclaredPageCount(json), self.readDeclaredTotal(json))
                 }
             }
             for await result in group {
-                if let result, !result.entries.isEmpty { return result }
+                if let result, !result.entries.isEmpty {
+                    group.cancelAll()
+                    return result
+                }
             }
             return nil
         }
@@ -695,18 +739,21 @@ final class SourceService {
         let requestUrl = buildSourceRequestUrl(raw: source.url, page: cursor.nextPage)
         do {
             let body = try await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout)
-            guard let json = SourceParser.jsonObject(from: body) else { return 0 }
-            var entries = SourceParser.parseVodJsonObject(json, source: source)
-            let rawCount = SourceParser.extractVodList(json).count
-            let declaredPages = readDeclaredPageCount(json)
-            let declaredTotal = readDeclaredTotal(json)
-
-            let existingIds = Database.shared.sourceVideoIDs(sourceId: sourceId)
-            let fresh = entries.filter { !existingIds.contains($0.id) }
-
-            if !entries.isEmpty {
-                _ = saveEntries(entries, sourceId: sourceId, replace: false)
+            let parsed = await offPool { [self] () -> (Int, [VideoFile], Int, Int?) in
+                guard let json = SourceParser.jsonObject(from: body) else { return (0, [], 0, nil) }
+                let list = SourceParser.parseVodJsonObject(json, source: source)
+                let rawCount = SourceParser.extractVodList(json).count
+                let pages = self.readDeclaredPageCount(json)
+                let total = self.readDeclaredTotal(json)
+                let existingIds = Database.shared.sourceVideoIDs(sourceId: sourceId)
+                let fresh = list.filter { !existingIds.contains($0.id) }
+                if !list.isEmpty { _ = self.saveEntries(list, sourceId: sourceId, replace: false) }
+                return (rawCount, fresh, pages, total)
             }
+            let rawCount = parsed.0
+            let fresh = parsed.1
+            let declaredPages = parsed.2
+            let declaredTotal = parsed.3
 
             cursor.nextPage += 1
             if let pageCount = declaredPages > 0 ? declaredPages : cursor.pageCount, cursor.nextPage > pageCount {
@@ -772,7 +819,7 @@ final class SourceService {
             guard let requestUrl = components.url?.absoluteString else { return [] }
             guard let body = try? await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout),
                   let json = SourceParser.jsonObject(from: body) else { return [] }
-            let entries = SourceParser.parseVodJsonObject(json, source: source)
+            let entries = await offPool { SourceParser.parseVodJsonObject(json, source: source) }
             if !entries.isEmpty { return await resolveSearchEntries(entries) }
             // 部分源 ac=detail 不支持 wd，回退 videolist
             return await searchWithAc(source: source, query: trimmed, ac: "videolist")
@@ -781,8 +828,10 @@ final class SourceService {
         // M3U/TXT 直播源：抓回全文按名字过滤
         if let body = try? await http.text(url: source.url, headers: source.headers, timeout: Self.requestTimeout) {
             let protocolType = SourceParser.detectProtocol(url: source.url, explicit: source.protocolType)
-            let entries = SourceParser.parseSourceContent(text: body, source: source, protocolType: protocolType)
-            return entries.filter { Pinyin.fuzzyMatch(text: $0.name, query: trimmed) }
+            return await offPool {
+                let entries = SourceParser.parseSourceContent(text: body, source: source, protocolType: protocolType)
+                return entries.filter { Pinyin.fuzzyMatch(text: $0.name, query: trimmed) }
+            }
         }
         return []
     }
@@ -894,7 +943,7 @@ final class SourceService {
 
     // MARK: - 并发工具
 
-    private func mapConcurrent<T, R>(_ items: [T],
+    func mapConcurrent<T, R>(_ items: [T],
                                      limit: Int,
                                      _ worker: @escaping (T) async -> R) async -> [R] {
         guard !items.isEmpty else { return [] }

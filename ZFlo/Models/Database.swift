@@ -39,9 +39,21 @@ final class Database {
     private static func makeConfiguration() -> Configuration {
         var config = Configuration()
         config.journalMode = .wal
-        // SQLite 遇到写锁冲突时最多等待 2 秒而不是立即失败/长时间自旋
-        config.busyMode = .timeout(2)
+        // busy timeout 缩短到 0.6s，避免协作池/调用线程在写冲突时原地干等 2 秒以上
+        config.busyMode = .timeout(0.6)
         return config
+    }
+
+    /// 全局唯一后台写队列：所有非主线程的批量源写库都汇入此串行队列，避免多源并发写锁互相抢
+    static let serialWriteQueue = DispatchQueue(label: "zflo.db.serial.write", qos: .utility)
+
+    /// 把源解析或批量写操作放到专用 GCD 队列执行（不占用 Swift cooperative 线程池！）
+    static func runOffCooperative<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            serialWriteQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
     }
 
     private static func openPool() -> DatabasePool {
@@ -491,8 +503,8 @@ final class Database {
     }
 
     func upsertPosition(_ p: PlayPosition) {
-        try? dbQueue.write { db in
-            try p.upsert(db)
+        Self.serialWriteQueue.async { [self] in
+            try? self.dbQueue.write { db in try p.upsert(db) }
         }
     }
 
@@ -556,8 +568,8 @@ final class Database {
     }
 
     func upsertFavorite(_ f: Favorite) {
-        try? dbQueue.write { db in
-            try f.upsert(db)
+        Self.serialWriteQueue.async { [self] in
+            try? self.dbQueue.write { db in try f.upsert(db) }
         }
     }
 
@@ -620,8 +632,8 @@ final class Database {
     }
 
     func saveStats(_ s: PlayStatsPayload) {
-        try? dbQueue.write { db in
-            try s.upsert(db)
+        Self.serialWriteQueue.async { [self] in
+            try? self.dbQueue.write { db in try s.upsert(db) }
         }
     }
 

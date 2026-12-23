@@ -218,7 +218,8 @@ final class PlayerPresentation: ObservableObject, Identifiable {
 
     private func select(index: Int) {
         guard index >= 0, index < queue.count else { return }
-        // 切集前把当前进度落库（用旧 queueIndex），避免丢掉最近 5 秒
+        // 切集前取消正在进行的起播，避免旧集后发起播覆盖新集
+        loadSeq += 1
         engine.saveProgress()
         flushWatchTime()
         queueIndex = index
@@ -236,6 +237,8 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         updateNowPlaying()
     }
 
+    private var loadSeq = 0
+
     private func play(_ item: VideoFile, fromStart: Bool) {
         // 释放上一集的 security scope
         securityAccess?.stop()
@@ -251,12 +254,41 @@ final class PlayerPresentation: ObservableObject, Identifiable {
             resume = 0
         }
 
+        title = item.name
         if item.isSource {
-            engine.play(urlString: key,
-                        fromStart: fromStart,
-                        resume: resume,
-                        referer: item.referer,
-                        userAgent: item.userAgent)
+            // 源视频统一先走本地并发预取代理（解 share 网页直链 + 并发预取 HLS 分片）：
+            // localURL 内部可能有 1~3 秒网页探测，放到专用后台队列执行，绝不阻塞主线程。
+            loadSeq += 1
+            let seq = loadSeq
+            let referer = item.referer
+            let userAgent = item.userAgent
+            let extraHeaders: [String: String] = {
+                var h: [String: String] = [:]
+                if let ref = referer, !ref.isEmpty { h["Referer"] = ref }
+                if let ua = userAgent, !ua.isEmpty { h["User-Agent"] = ua }
+                return h
+            }()
+            engine.isBuffering = true
+            engine.errorMessage = nil
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let localProxyURL = LocalHLSProxy.shared.localURL(
+                    for: key,
+                    referer: referer,
+                    userAgent: userAgent,
+                    headers: extraHeaders
+                )
+                DispatchQueue.main.async {
+                    guard let self, seq == self.loadSeq, !self.isClosed else { return }
+                    let finalURL = localProxyURL?.absoluteString ?? key
+                    // 若走了本地代理（分片已被并发预取进内存/磁盘），本地缓存读取极快，VLC 缓存只需小窗口即可秒开秒跳
+                    self.engine.networkCachingOverride = (localProxyURL != nil) ? 300 : nil
+                    self.engine.play(urlString: finalURL,
+                                     fromStart: fromStart,
+                                     resume: resume,
+                                     referer: localProxyURL != nil ? nil : referer,
+                                     userAgent: userAgent)
+                }
+            }
         } else {
             // 外部文件夹需要 security-scoped 访问；沙盒内文件直接播放
             let access = FileSystem.beginAccess(for: item.path)
@@ -265,13 +297,13 @@ final class PlayerPresentation: ObservableObject, Identifiable {
                 return
             }
             securityAccess = access
+            engine.networkCachingOverride = nil
             engine.play(urlString: access.url.path,
                         fromStart: fromStart,
                         resume: resume,
                         referer: nil,
                         userAgent: nil)
         }
-        title = item.name
     }
 
     // MARK: - 进度 / 统计

@@ -22,6 +22,7 @@ struct SearchView: View {
     @State private var history: [String] = []
     @State private var suggestions: [SuggestItem] = []
     @State private var viewMode: SearchMode = .all
+    @State private var dedupeSeq = 0
     @State private var suggestTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?
     /// 搜索批次号：新搜索发起后，旧批次迟到的结果直接丢弃
@@ -387,15 +388,30 @@ struct SearchView: View {
     }
 
     private func recomputeResults() {
-        switch viewMode {
-        case .all:
-            let localSources = localResults.filter(\.isSource)
-            let merged = SourceDedupe.dedupe(localSources + onlineResults)
-            results = localResults.filter { !$0.isSource } + merged
-        case .local:
-            results = localResults.filter { !$0.isSource }
-        case .source:
-            results = SourceDedupe.dedupe(localResults.filter(\.isSource) + onlineResults)
+        let mode = viewMode
+        let local = localResults
+        let online = onlineResults
+        // 本地模式无跨源正则：直接算；其余把 SourceDedupe.dedupe 放后台线程，避免每个源返回都在主线程跑全量正则去重卡 UI
+        if mode == .local {
+            results = local.filter { !$0.isSource }
+            return
+        }
+        dedupeSeq += 1
+        let mySeq = dedupeSeq
+        DispatchQueue.global(qos: .userInitiated).async {
+            let out: [VideoFile]
+            switch mode {
+            case .all:
+                let localSources = local.filter(\.isSource)
+                out = local.filter { !$0.isSource } + SourceDedupe.dedupe(localSources + online)
+            case .source:
+                out = SourceDedupe.dedupe(local.filter(\.isSource) + online)
+            default:
+                out = local.filter { !$0.isSource }
+            }
+            DispatchQueue.main.async {
+                if mySeq == dedupeSeq { results = out }
+            }
         }
     }
 
@@ -508,14 +524,23 @@ struct SearchView: View {
                 }
                 return
             }
+            // 有界并发（最多 4 个源同时在线搜索），防止几百个源同时发 HTTP + 解析把网络与线程打满导致卡死
+            let maxConcurrentSources = 4
             await withTaskGroup(of: [VideoFile].self) { group in
-                for source in sources {
-                    group.addTask {
-                        await SourceService.shared.search(source: source, query: q)
+                var iterator = sources.makeIterator()
+                for _ in 0..<min(maxConcurrentSources, sources.count) {
+                    if let s = iterator.next() {
+                        group.addTask { await SourceService.shared.search(source: s, query: q) }
                     }
                 }
-                for await entries in group {
-                    if Task.isCancelled { break }
+                while let entries = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if let next = iterator.next() {
+                        group.addTask { await SourceService.shared.search(source: next, query: q) }
+                    }
                     await MainActor.run {
                         guard seq == searchSeq else { return }
                         var seen = Set(localResults.map(\.id))
@@ -564,14 +589,19 @@ struct SearchView: View {
     private func play(_ video: VideoFile) {
         savedScrollY = currentScrollY
         dismissKeyboard()
-
-        var candidates = Database.shared.allVideos()
-        var seen = Set(candidates.map(\.id))
-        for item in localResults + onlineResults where seen.insert(item.id).inserted {
-            candidates.append(item)
+        let local = localResults
+        let online = onlineResults
+        Task.detached(priority: .userInitiated) {
+            var candidates = Database.shared.allVideos()
+            var seen = Set(candidates.map(\.id))
+            for item in local + online where seen.insert(item.id).inserted {
+                candidates.append(item)
+            }
+            let queue = VideoLibraryService.shared.queueFor(video: video, in: candidates)
+            await MainActor.run {
+                appState.play(video: video, queue: queue.isEmpty ? [video] : queue)
+            }
         }
-        let queue = VideoLibraryService.shared.queueFor(video: video, in: candidates)
-        appState.play(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 
     private func closeSearch() {

@@ -30,6 +30,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var bufferWatchdog: Timer?
 
     private var hasStartedPlaying = false
+    /// 由外部设置的网络缓存覆盖值（走本地并发预取代理时设为 300ms，直连时默认 3000ms）
+    var networkCachingOverride: Int? = nil
     /// 用户显式暂停标记：屏蔽 pause() 调用前已派发的迟到 .playing 回调，防止 UI 被回写成播放中
     private var userPaused = false
     /// 新媒体正在打开：期间忽略上一路媒体迟到的 stopped/paused/ended 事件
@@ -102,6 +104,8 @@ final class PlayerEngine: NSObject, ObservableObject {
               resume: Double = 0,
               referer: String? = nil,
               userAgent: String? = nil) {
+        pendingSeekWork?.cancel()
+        pendingSeekWork = nil
         isStarting = true
         userPaused = false
         mediaPlayer.stop()
@@ -124,15 +128,27 @@ final class PlayerEngine: NSObject, ObservableObject {
         let media = VLCMedia(url: url)
         // VLCKit 的媒体选项必须带前导冒号，否则会被当成 MRL 附加项而不是 libvlc 选项
         media.addOption(":avcodec-hw=videotoolbox")
-        // 网络缓存设 1200ms 平衡首屏起播速度与快进缓冲（600ms 太小导致快进必触发 buffering 闪屏）
         let isNetwork = url.scheme?.hasPrefix("http") == true || url.scheme?.hasPrefix("rtmp") == true
-        media.addOption(":network-caching=\(isNetwork ? 1200 : 300)")
-        media.addOption(":live-caching=800")
+        let isLoopbackProxy = url.host == "127.0.0.1" || url.host == "localhost"
+        let networkCache: Int
+        if isLoopbackProxy {
+            // 本地并发预取代理：数据就在本机，300ms 缓存即可实现秒起播、秒 seek（seek 命中本地缓存毫秒完成）
+            networkCache = 300
+        } else if isNetwork {
+            // 直连慢源：加大缓冲到 5 秒减少断粮
+            networkCache = 5000
+        } else {
+            networkCache = 300
+        }
+        media.addOption(":network-caching=\(networkCachingOverride ?? networkCache)")
+        media.addOption(":live-caching=\(isLoopbackProxy ? 600 : 2000)")
         media.addOption(":rtsp-timeout=10000")
         media.addOption(":http-reconnect=true")
-        // 注意：去掉 :adaptive-logic=highest（强制最高清晰度会让 HLS 每次起播/切流去拉超大分片导致加载极慢），改用默认自适应
-        // 关键提速：用 VLC 原生 :start-time 在打开流时直接定位到续播点，
-        // 不再「从 0 秒起播 → 拉流缓冲 → 再 seek 跳一次」，省掉整次二次加载。
+        // 直连走默认自适应；本地代理直接拉唯一源避免 adaptive 切级重拉 manifest
+        if !isLoopbackProxy {
+            media.addOption(":adaptive-logic=default")
+        }
+        // 用 VLC 原生 :start-time 直接定位续播点（一次起播到位）
         if resumeAt > 0 {
             media.addOption(String(format: ":start-time=%.2f", resumeAt))
             pendingStart = resumeAt
@@ -251,6 +267,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 播完后重播
     func replay() {
         pendingSeek = nil
+        pendingSeekWork?.cancel()
+        pendingSeekWork = nil
         isEnded = false
         userPaused = false
         setCurrentTime(0)
@@ -272,18 +290,26 @@ final class PlayerEngine: NSObject, ObservableObject {
         pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
         isEnded = false
         setCurrentTime(target)
-        // 暂停态 seek 时不要触发 loading 菊花闪烁（VLC 解出一帧会进 paused）
-        if userPaused || !isPlaying {
-            mediaPlayer.time = makeVLCTime(target)
-        } else {
-            mediaPlayer.time = makeVLCTime(target)
+        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
+        isEnded = false
+        setCurrentTime(target)
+        // 合并连续快进点击：150ms 内多次快进只下发最后一次 seek 给 VLC，
+        // 避免每点一下快进 10 秒就 flush 重拉一次分片（点 3 下触发 3 次完整加载）
+        pendingSeekWork?.cancel()
+        let targetMs = target
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.mediaPlayer.time = self.makeVLCTime(targetMs)
         }
+        pendingSeekWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
         onSeek?(target)
     }
 
     // MARK: - 缓冲菊花防闪烁（仅在持续缓冲 > 0.6 秒且正在播放时才显示）
 
     private var showLoadingWork: DispatchWorkItem?
+    private var pendingSeekWork: DispatchWorkItem?
 
     private func setBuffering(_ buffering: Bool, delayShow: Bool) {
         showLoadingWork?.cancel()

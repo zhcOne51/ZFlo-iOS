@@ -11,6 +11,17 @@ final class DownloadService: NSObject, ObservableObject {
     @Published var tasks: [DownloadTask] = []
 
     private var activeTasks: [String: Task<Void, Never>] = [:]
+    private let activeTasksLock = NSLock()
+
+    private func activeTask(for id: String) -> Task<Void, Never>? {
+        activeTasksLock.lock(); defer { activeTasksLock.unlock() }
+        return activeTasks[id]
+    }
+
+    private func setActiveTask(_ task: Task<Void, Never>?, for id: String) {
+        activeTasksLock.lock(); defer { activeTasksLock.unlock() }
+        if let task { activeTasks[id] = task } else { activeTasks.removeValue(forKey: id) }
+    }
     private let concurrencyLimit = 4
     // 进度落库与 @Published 刷新节流：避免下载速度较快时每秒数十次写 SQLite + 全量重刷 tasks 把主线程拖卡
     private let progressLock = NSLock()
@@ -104,7 +115,7 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     func start(taskID: String) {
-        guard activeTasks[taskID] == nil else { return }
+        guard activeTask(for: taskID) == nil else { return }
         guard var t = Database.shared.downloadTask(id: taskID) else { return }
         t.status = "running"
         t.errorText = nil
@@ -125,12 +136,12 @@ final class DownloadService: NSObject, ObservableObject {
                 await self.downloadDirect(taskID: taskID)
             }
         }
-        activeTasks[taskID] = job
+        setActiveTask(job, for: taskID)
     }
 
     func pause(taskID: String) {
-        activeTasks[taskID]?.cancel()
-        activeTasks[taskID] = nil
+        activeTask(for: taskID)?.cancel()
+        setActiveTask(nil, for: taskID)
         statusCacheLock.lock()
         statusCache[taskID] = "paused"
         statusCacheLock.unlock()
@@ -144,8 +155,8 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     func remove(taskID: String) {
-        activeTasks[taskID]?.cancel()
-        activeTasks[taskID] = nil
+        activeTask(for: taskID)?.cancel()
+        setActiveTask(nil, for: taskID)
         statusCacheLock.lock()
         statusCache.removeValue(forKey: taskID)
         statusCacheLock.unlock()
@@ -631,11 +642,7 @@ final class DownloadService: NSObject, ObservableObject {
     }
 
     private func clearActive(taskID: String) {
-        if Thread.isMainThread {
-            activeTasks[taskID] = nil
-        } else {
-            DispatchQueue.main.async { [weak self] in self?.activeTasks[taskID] = nil }
-        }
+        setActiveTask(nil, for: taskID)
     }
 
     private func fail(taskID: String, error: String) {
