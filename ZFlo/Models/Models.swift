@@ -4,7 +4,7 @@ import GRDB
 // MARK: - 本地视频（对标 shared/types.ts VideoFile）
 // 属性顺序 = 各调用点统一顺序；全部带默认值，memberwise init 可按 label 任意省略
 
-struct VideoFile: Codable, FetchableRecord, PersistableRecord, Equatable {
+struct VideoFile: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
     var id: String = ""
     var name: String = ""
     var path: String = ""

@@ -32,7 +32,12 @@ extension VideoFile {
 
     static func registerVariants(_ map: [String: [SourceVariant]]) {
         variantsLock.lock()
-        variantsStore = map
+        // 多个列表（片源页 / 搜索结果）会各自调用 dedupe；整体替换会清掉别的视图的线路，
+        // 导致「N 源」角标/选源弹窗消失，这里合并而不是覆盖。
+        if variantsStore.count > 4000 { variantsStore.removeAll() }
+        for (key, value) in map {
+            variantsStore[key] = value
+        }
         variantsLock.unlock()
     }
 }
@@ -257,10 +262,12 @@ enum SourceDedupe {
     /// 把选中的线路换成可播放的条目（对齐 buildPlayableFromVariant）
     static func playable(from video: VideoFile, variant: SourceVariant) -> VideoFile {
         var copy = video
-        copy.id = variant.id
+        copy.id = variant.id.isEmpty ? "\(variant.sourceId):\(variant.url)" : variant.id
         copy.sourceId = variant.sourceId
         copy.sourceName = variant.sourceName
-        copy.path = variant.url
+        // 保持与数据库一致的合成 path（源ID:URL），否则 saveProgress 查不到 videos 行，
+        // 卡片进度/继续观看不会更新；真实播放地址仍在 networkUrl。
+        copy.path = variant.sourceId.isEmpty ? variant.url : "\(variant.sourceId):\(variant.url)"
         copy.networkUrl = variant.url
         copy.referer = variant.referer
         copy.thumbnail = variant.thumbnail ?? video.thumbnail

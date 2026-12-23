@@ -83,6 +83,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(isPresented: $showingParser) {
             ParserResultView(url: parseURL.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -108,6 +109,7 @@ struct ParserResultView: View {
     let url: String
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var appState: AppState
     @State private var videos: [VideoExtractorService.ExtractedVideo] = []
     @State private var error: String?
     @State private var loading = true
@@ -226,6 +228,8 @@ struct ParserResultView: View {
             userAgent: video.headers["User-Agent"],
             createdAt: Date().timeIntervalSince1970
         )
+        // 避免底部 mini 播放器与解析播放同时出声
+        appState.closePlayer()
         player = PlayerPresentation(video: vf, queue: [vf])
     }
 

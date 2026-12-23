@@ -1,7 +1,7 @@
 import SwiftUI
 import GRDB
 
-/// 播放列表 / 收藏 / 统计 / 下载 四个 Tab
+/// 播放列表 / 收藏 / 统计 / 下载
 
 // MARK: - 播放列表
 
@@ -28,15 +28,19 @@ struct PlaylistsView: View {
             .background(Color.background)
             .overlay {
                 if playlists.isEmpty {
-                    EmptyStateView(icon: "list.bullet.rectangle", title: "还没有播放列表", subtitle: "从视频长按或详情里加入")
+                    EmptyStateView(icon: "list.bullet.rectangle", title: "还没有播放列表", subtitle: "长按视频卡片，选择「加入播放列表」")
                 }
             }
             .navigationTitle("播放列表")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingNew = true } label: { Image(systemName: "plus") }
                 }
             }
+        }
+        .onChange(of: appState.currentTab) { _, tab in
+            if tab == .playlists { reload() }
         }
         .alert("新建播放列表", isPresented: $showingNew) {
             TextField("名称", text: $newName)
@@ -95,7 +99,7 @@ struct PlaylistDetailView: View {
     var body: some View {
         Group {
             if videos.isEmpty {
-                EmptyStateView(icon: "list.bullet.rectangle", title: "列表是空的", subtitle: "从媒体库长按视频加入")
+                EmptyStateView(icon: "list.bullet.rectangle", title: "列表是空的", subtitle: "长按视频卡片，选择「加入播放列表」")
             } else {
                 VideoGrid(videos: videos, onPlay: play)
             }
@@ -103,21 +107,62 @@ struct PlaylistDetailView: View {
         .navigationTitle(playlist.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: loadVideos)
+        .onChange(of: appState.isPlayerPresented) { _, presented in
+            if !presented { loadVideos() }
+        }
     }
 
     private func loadVideos() {
         let items = Database.shared.playlistItems(id: playlist.id)
             .sorted { $0.sortOrder < $1.sortOrder }
-        // 源视频按 networkUrl 兜底，避免加入列表后源条目丢失
-        videos = items.compactMap {
-            Database.shared.video(path: $0.videoPath) ?? Database.shared.video(networkUrl: $0.videoPath)
+        // 源视频按 networkUrl 兜底；在线搜索结果不在库里时从合成 path 还原可播放条目
+        videos = items.compactMap { item in
+            if let found = Database.shared.video(path: item.videoPath)
+                ?? Database.shared.video(networkUrl: item.videoPath) {
+                return found
+            }
+            let path = item.videoPath
+            let networkUrl: String?
+            if path.hasPrefix("http://") || path.hasPrefix("https://") {
+                networkUrl = path
+            } else if let range = path.range(of: ":http") {
+                networkUrl = String(path[range.lowerBound...].dropFirst())
+            } else {
+                networkUrl = nil
+            }
+            guard let networkUrl else { return nil }
+            var referer: String?
+            var userAgent: String?
+            if let colon = path.firstIndex(of: ":"), path[..<colon].contains("-") {
+                let sourceId = String(path[..<colon])
+                if let source = Database.shared.source(id: sourceId) {
+                    referer = source.headers["Referer"]
+                    userAgent = source.headers["User-Agent"]
+                }
+            }
+            let name = Database.shared.position(key: networkUrl)?.name
+                ?? URL(string: networkUrl)?.lastPathComponent
+                ?? "在线视频"
+            return VideoFile(
+                id: path,
+                name: name,
+                path: path,
+                size: 0,
+                extension: "",
+                folderPath: "在线播放",
+                sourceId: "online",
+                sourceName: "在线播放",
+                sourceType: "vod",
+                networkUrl: networkUrl,
+                referer: referer,
+                userAgent: userAgent
+            )
         }
     }
 
     private func play(_ video: VideoFile) {
         let queue = videos
-        let presentation = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
-        appState.player = presentation
+        appState.play(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 }
 
@@ -155,6 +200,8 @@ struct FavoritesView: View {
                             for idx in offsets {
                                 Database.shared.deleteFavorite(path: favorites[idx].path)
                             }
+                            // 同步 FavoriteService，卡片长按菜单/播放器星标才会跟着变
+                            FavoriteService.shared.reload()
                             reload()
                         }
                     }
@@ -164,7 +211,11 @@ struct FavoritesView: View {
                 }
             }
             .navigationTitle("收藏")
+            .navigationBarTitleDisplayMode(.inline)
             .onAppear(perform: reload)
+            .onChange(of: appState.currentTab) { _, tab in
+                if tab == .favorites { reload() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .zfloFavoritesDidChange)) { _ in
                 reload()
             }
@@ -173,12 +224,52 @@ struct FavoritesView: View {
 
     private func play(_ fav: Favorite) {
         // 本地视频按 path 查；源视频收藏的是合成 path（源ID:URL），先按 path 查，
-        // 查不到再按 networkUrl 兜底，避免收藏源视频点了没反应。
-        let video = Database.shared.video(path: fav.path)
+        // 查不到再按 networkUrl 兜底；在线搜索结果不在库里时从合成 path 还原可播放条目。
+        let found = Database.shared.video(path: fav.path)
             ?? Database.shared.video(networkUrl: fav.path)
-        guard let video else { return }
-        let queue = VideoLibraryService.shared.queueFor(video: video, in: Database.shared.allVideos())
-        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
+        let video: VideoFile
+        if let found {
+            video = found
+        } else {
+            let networkUrl: String?
+            if fav.path.hasPrefix("http://") || fav.path.hasPrefix("https://") {
+                networkUrl = fav.path
+            } else if let range = fav.path.range(of: ":http") {
+                networkUrl = String(fav.path[range.lowerBound...].dropFirst())
+            } else {
+                networkUrl = nil
+            }
+            guard let networkUrl else { return }
+            // 合成 path = "源ID:URL"；在线搜索结果不在库里，但源本身在库里，
+            // 取回 Referer/UA，避免防盗链源收藏后播放 403。
+            var referer: String?
+            var userAgent: String?
+            if let colon = fav.path.firstIndex(of: ":"), fav.path[..<colon].contains("-") {
+                let sourceId = String(fav.path[..<colon])
+                if let source = Database.shared.source(id: sourceId) {
+                    referer = source.headers["Referer"]
+                    userAgent = source.headers["User-Agent"]
+                }
+            }
+            video = VideoFile(
+                id: fav.path,
+                name: fav.name,
+                path: fav.path,
+                size: 0,
+                extension: "",
+                folderPath: "在线播放",
+                thumbnail: fav.thumbnail,
+                sourceId: "favorite",
+                sourceName: "在线播放",
+                sourceType: "vod",
+                networkUrl: networkUrl,
+                referer: referer,
+                userAgent: userAgent,
+                createdAt: fav.addedAt,
+                duration: fav.duration
+            )
+        }
+        appState.play(video: video, in: Database.shared.allVideos())
     }
 
     private func reload() {
@@ -189,6 +280,7 @@ struct FavoritesView: View {
 // MARK: - 统计
 
 struct StatsView: View {
+    @EnvironmentObject var appState: AppState
     @State private var stats = PlayStatsPayload()
     @State private var topVideos: [(name: String, count: Int, duration: Double)] = []
     @State private var showingSettings = false
@@ -230,6 +322,7 @@ struct StatsView: View {
                 .padding()
             }
             .navigationTitle("统计")
+            .navigationBarTitleDisplayMode(.inline)
             .background(Color.background.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -242,6 +335,9 @@ struct StatsView: View {
                 SettingsView()
             }
             .onAppear(perform: load)
+            .onChange(of: appState.currentTab) { _, tab in
+                if tab == .stats { load() }
+            }
         }
     }
 
@@ -331,8 +427,9 @@ struct DownloadsView: View {
                 }
             }
             .navigationTitle("下载")
+            .navigationBarTitleDisplayMode(.inline)
             .onAppear { tasks = service.tasks }
-            .onChange(of: service.tasks) { newTasks in tasks = newTasks }
+            .onChange(of: service.tasks) { _, newTasks in tasks = newTasks }
         }
     }
 

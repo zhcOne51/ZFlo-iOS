@@ -105,6 +105,10 @@ final class SourceService {
 
     // MARK: - 订阅刷新
 
+    private func missingSourceResult(_ sourceId: String) -> SourceRefreshResult {
+        SourceRefreshResult(sourceId: sourceId, success: false, error: "源已被删除")
+    }
+
     private func refreshSubscription(source: SourceItem, force: Bool) async -> SourceRefreshResult {
         let now = Date().timeIntervalSince1970
         var updated = source
@@ -116,12 +120,18 @@ final class SourceService {
             let body = try await http.text(url: source.url,
                                            headers: source.headers,
                                            timeout: Self.subscriptionTimeout)
+            // 刷新期间源被删除：不能把已删除的源写回数据库
+            guard Database.shared.source(id: source.id) != nil else {
+                return missingSourceResult(source.id)
+            }
             let candidates = SourceParser.parseSubscriptionSources(text: body, source: source)
             guard !candidates.isEmpty else {
                 updated.status = "error"
                 updated.lastError = "订阅内容里没有解析到任何源（可能返回空内容、防护页或格式不支持）"
                 updated.updatedAt = now
-                Database.shared.upsertSource(updated)
+                if Database.shared.source(id: source.id) != nil {
+                    Database.shared.upsertSource(updated)
+                }
                 NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
@@ -137,6 +147,9 @@ final class SourceService {
                 return await refreshEntries(source: vod, force: true)
             }
 
+            guard Database.shared.source(id: source.id) != nil else {
+                return missingSourceResult(source.id)
+            }
             let children = syncDerivedSources(subscription: source, candidates: candidates)
             let derivedCount = Database.shared.sources(originSourceId: source.id).count
             updated.status = "active"
@@ -174,7 +187,9 @@ final class SourceService {
             updated.status = "error"
             updated.lastError = error.localizedDescription
             updated.updatedAt = now
-            Database.shared.upsertSource(updated)
+            if Database.shared.source(id: source.id) != nil {
+                Database.shared.upsertSource(updated)
+            }
             NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
             return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
         }
@@ -289,6 +304,9 @@ final class SourceService {
            directKind.ext != "http",
            directKind.ext != ".txt",
            directKind.ext != ".m3u" {
+            guard Database.shared.source(id: source.id) != nil else {
+                return missingSourceResult(source.id)
+            }
             let entry = SourceParser.buildEntry(source,
                                                 name: source.name.isEmpty ? "直链" : source.name,
                                                 url: source.url,
@@ -319,6 +337,10 @@ final class SourceService {
             let body = try await http.text(url: requestUrl,
                                            headers: source.headers,
                                            timeout: Self.requestTimeout)
+            // 刷新期间源被删除：不能继续写条目/把源写回数据库
+            guard Database.shared.source(id: source.id) != nil else {
+                return missingSourceResult(source.id)
+            }
 
             var entries: [VideoFile] = []
             var declaredPages = 0
@@ -406,17 +428,24 @@ final class SourceService {
                 updated.status = "error"
                 updated.lastError = "未解析到任何条目（源可能返回空内容、防护页或接口结构已变更）"
                 updated.updatedAt = now
-                Database.shared.upsertSource(updated)
+                if Database.shared.source(id: source.id) != nil {
+                    Database.shared.upsertSource(updated)
+                }
                 NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
 
+            guard Database.shared.source(id: source.id) != nil else {
+                return missingSourceResult(source.id)
+            }
             let saved = saveEntries(entries, sourceId: source.id, replace: true)
             guard saved else {
                 updated.status = "error"
                 updated.lastError = "条目写入数据库失败"
                 updated.updatedAt = now
-                Database.shared.upsertSource(updated)
+                if Database.shared.source(id: source.id) != nil {
+                    Database.shared.upsertSource(updated)
+                }
                 NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
@@ -455,7 +484,9 @@ final class SourceService {
             updated.status = "error"
             updated.lastError = error.localizedDescription
             updated.updatedAt = now
-            Database.shared.upsertSource(updated)
+            if Database.shared.source(id: source.id) != nil {
+                Database.shared.upsertSource(updated)
+            }
             NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
             return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
         }

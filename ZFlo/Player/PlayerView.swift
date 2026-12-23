@@ -7,40 +7,35 @@ import VLCKit
 #endif
 import AVFoundation
 
-/// 全屏播放器：布局照抄手机网页版 PlayerView.jsx + app.css
-/// 顶栏：返回箭头 + 标题（渐变背景）
-/// 底栏：进度轨道（缓冲/已播/圆点）→ 左时间 / 中(快退·播放·快进) / 右(倍速·工具·横屏)
-/// 工具面板：静音/画面比例/截图/音轨/字幕/播放列表/设置；倍速弹菜单
+/// 全屏播放器
+/// 顶栏：收起（mini 播放条）+ 标题 + 收藏 + 工具
+/// 底栏：进度条（当前/总时长）+ 上一集/快退10秒/播放/快进10秒/下一集 + 倍速
 /// 手势：单击显隐 / 双击左右±10s / 横滑 seek / 竖滑左音量右亮度
+/// 工具：原生 sheet（音量/静音/画面比例/截图/音轨/字幕/播放列表/停止播放）
 struct PlayerView: View {
     @ObservedObject var presentation: PlayerPresentation
     var closeOnDisappear: Bool = false
+    var onMinimize: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var favorites = FavoriteService.shared
 
     @State private var controlsVisible = true
     @State private var controlsTimer: DispatchWorkItem?
-    @State private var volume: Double = 0.7
-    @State private var brightness: Double = UIScreen.main.brightness
-    @State private var seekingFlash = false
+    @State private var hud: PlayerHUD?
+    @State private var hudTimer: DispatchWorkItem?
     @State private var dragAxis: DragAxis?
     @State private var dragStartTime: Double = 0
     @State private var dragStartVolume: Double = 0.7
     @State private var dragStartBrightness: Double = UIScreen.main.brightness
+    @State private var initialBrightness: Double = UIScreen.main.brightness
     @State private var seekPreview: Double?
-    @State private var lastSeekAt: TimeInterval = 0
     @State private var speedMenuOpen = false
-    @State private var toolsPanelOpen = false
-    @State private var activeTool: Tool?
-    @State private var muted = false
+    @State private var showingTools = false
     @State private var scrubbing = false
-    @State private var scrubTime: Double = 0
 
     private enum DragAxis { case horizontal, vertical }
-    private enum Tool { case audio, subtitle, queue, aspect, settings }
-
     private let speedRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
-    private let aspectOptions = [("auto", "自动"), ("16:9", "16:9"), ("4:3", "4:3"), ("fill", "填充")]
 
     var body: some View {
         ZStack {
@@ -57,73 +52,29 @@ struct PlayerView: View {
                 .contentShape(Rectangle())
                 .gesture(tapGesture)
                 .gesture(dragGesture)
-                .allowsHitTesting(true)
 
-            // 暂停时的居中播放按钮（液态玻璃圆形）
-            if !presentation.isPlaying && !presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
-                Button {
-                    presentation.toggle()
-                } label: {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 28))
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 68)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
+            // 控制隐藏且暂停时的居中播放/重播按钮（控制可见时底栏已有播放键，避免重复）
+            if showCenterPlay {
+                centerPlayButton
             }
 
-            // seek 闪显（对齐 .gesture-hint）
-            if seekingFlash {
-                VStack {
-                    Spacer()
-                    Text("\(Formatters.duration(seekPreview ?? presentation.displayTime)) / \(Formatters.duration(presentation.engine.duration))")
-                        .font(.title3.monospacedDigit())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 20).padding(.vertical, 10)
-                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 20))
-                    Spacer().frame(height: 120)
-                }
-                .allowsHitTesting(false)
+            if let hud {
+                hudView(hud)
             }
 
             // 加载态（对齐 .p-loading）
-            if presentation.engine.isBuffering {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.3)
-                    Text("正在加载…")
-                        .font(.system(size: 14))
-                        .foregroundColor(.white)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black.opacity(0.4))
-                .allowsHitTesting(false)
+            if presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
+                loadingView
             }
 
             // 错误态
             if let err = presentation.engine.errorMessage {
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundColor(.yellow)
-                    Text(err)
-                        .font(.callout)
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                    HStack(spacing: 12) {
-                        Button("重试") { presentation.retry() }
-                            .buttonStyle(.bordered)
-                        Button("关闭") { closePlayer() }
-                            .buttonStyle(.borderedProminent)
-                    }
-                }
-                .padding()
+                errorView(err)
             }
 
-            // 控制层（对齐 .p-header / .p-controls，显隐带过渡）
+            // 控制层
             if controlsVisible {
-                VStack {
+                VStack(spacing: 0) {
                     topBar
                     Spacer()
                     bottomBar
@@ -131,425 +82,336 @@ struct PlayerView: View {
                 .transition(.opacity)
             }
 
-            // 倍速菜单（对齐 .speed-menu）
+            // 倍速菜单
             if speedMenuOpen {
-                speedMenu
-            }
-
-            // 工具面板（对齐 .tools-panel）
-            if toolsPanelOpen {
-                toolsPanel
+                speedMenuOverlay
             }
         }
-        .statusBarHidden(controlsVisible)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
         .onAppear {
+            initialBrightness = UIScreen.main.brightness
             presentation.startPlayback()
-            presentation.engine.mediaPlayer.audio?.volume = Int32(volume * 100)
-            scheduleHide()
             UIApplication.shared.isIdleTimerDisabled = true
+            controlsVisible = true
+            scheduleAutoHide()
         }
-        .onChange(of: presentation.engine.isPlaying) { _, playing in
+        .onChange(of: presentation.isPlaying) { _, playing in
             if playing {
-                scheduleHide()
+                scheduleAutoHide()
             } else {
-                controlsTimer?.cancel()
+                cancelAutoHide()
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
             }
         }
-        .onChange(of: presentation.aspectMode) { _, mode in
-            presentation.engine.setAspectMode(mode)
+        .onChange(of: showingTools) { _, open in
+            if open { cancelAutoHide() } else { scheduleAutoHide() }
+        }
+        .onChange(of: speedMenuOpen) { _, open in
+            if open { cancelAutoHide() } else { scheduleAutoHide() }
+        }
+        .onChange(of: scrubbing) { _, dragging in
+            if dragging { cancelAutoHide() } else { scheduleAutoHide() }
+        }
+        .sheet(isPresented: $showingTools) {
+            PlayerToolsSheet(presentation: presentation, onClosePlayback: {
+                closePlayer()
+            })
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(.dark)
         }
         .onDisappear {
+            cancelAutoHide()
+            cancelHUD()
+            UIScreen.main.brightness = initialBrightness
             UIApplication.shared.isIdleTimerDisabled = false
             if closeOnDisappear {
                 presentation.close()
+            } else if !presentation.isClosed {
+                presentation.engine.saveProgress()
             }
         }
     }
 
-    // MARK: - 顶栏（对齐 .p-header：返回箭头 + 标题，顶部黑色渐变）
+    // MARK: - 顶栏
 
     private var topBar: some View {
-        HStack(spacing: 4) {
-            Button { dismiss() } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .glassEffect(.regular.interactive(), in: .circle)
+        HStack(spacing: 8) {
+            glassButton(icon: "chevron.down", size: 36, fontSize: 15, label: "收起") {
+                minimizePlayer()
             }
             Text(presentation.title)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8)
-            Button {
-                if let img = presentation.engine.snapshot() {
-                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-                }
-            } label: {
-                Image(systemName: "camera")
-                    .font(.system(size: 16))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .glassEffect(.regular.interactive(), in: .circle)
+                .padding(.horizontal, 4)
+            glassButton(
+                icon: favorites.isFavorite(presentation.currentVideo) ? "star.fill" : "star",
+                size: 36,
+                fontSize: 15,
+                tint: favorites.isFavorite(presentation.currentVideo) ? .favorite : .white,
+                label: "收藏"
+            ) {
+                toggleFavorite()
             }
-            Button { closePlayer() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .glassEffect(.regular.interactive(), in: .circle)
+            glassButton(icon: "ellipsis", size: 36, fontSize: 16, label: "更多") {
+                withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
+                showingTools = true
             }
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
-        .padding(.bottom, 24)
+        .padding(.bottom, 28)
         .background(
-            LinearGradient(colors: [Color.black.opacity(0.45), .clear],
+            LinearGradient(colors: [Color.black.opacity(0.55), .clear],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
         )
     }
 
-    // MARK: - 底栏（对齐 .p-controls：进度轨道 + prow 三段）
+    // MARK: - 底栏
 
     private var bottomBar: some View {
-        VStack(spacing: 6) {
-            // 进度轨道（对齐 .pbar：4px 轨道 + accent 已播 + 圆点）
-            GeometryReader { geo in
-                let total = max(1, presentation.engine.duration)
-                let progress = scrubbing ? scrubTime : presentation.displayTime
-                let pct = min(1, max(0, progress / total))
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.25)).frame(height: 4)
-                    Capsule().fill(Color.accent).frame(width: geo.size.width * pct, height: 4)
-                    Circle()
-                        .fill(Color.accent)
-                        .frame(width: 14, height: 14)
-                        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
-                        .offset(x: geo.size.width * pct - 7)
+        VStack(spacing: 8) {
+            PlayerProgressBar(
+                time: presentation.displayTime,
+                duration: presentation.engine.duration,
+                onSeek: { target in
+                    presentation.seek(to: target)
+                    showHUD(icon: "arrow.left.and.right",
+                            text: "\(timeText(target)) / \(Formatters.duration(presentation.engine.duration))",
+                            duration: 0.7)
+                },
+                onScrubbingChanged: { value in
+                    scrubbing = value
                 }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            // 拖动只更新预览时间，不驱动 VLC：连续 seek 会把播放器卡死
-                            scrubbing = true
-                            let x = min(max(0, value.location.x), geo.size.width)
-                            scrubTime = Double(x / geo.size.width) * total
-                        }
-                        .onEnded { value in
-                            let x = min(max(0, value.location.x), geo.size.width)
-                            let target = Double(x / geo.size.width) * total
-                            scrubTime = target
-                            presentation.engine.seek(to: target)
-                            // 松手后短暂保持预览值，等 VLC 应用新位置再回到实时进度
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                scrubbing = false
-                            }
-                        }
-                )
-            }
-            .frame(height: 28)
-            .padding(.horizontal, 2)
+            )
 
-            // prow：左时间 / 中(快退·播放·快进) / 右(倍速·工具·横屏)
-            HStack {
-                Text("\(Formatters.duration(presentation.displayTime)) / \(Formatters.duration(presentation.engine.duration))")
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
+            ZStack {
                 HStack(spacing: 6) {
-                    Button { seekBy(-10) } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.system(size: 20))
-                            .foregroundColor(.white)
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.interactive(), in: .circle)
+                    if presentation.queue.count > 1 {
+                        glassButton(icon: "backward.end.fill", size: 34, fontSize: 14, label: "上一集") {
+                            presentation.previousOrRestart()
+                            scheduleAutoHide()
+                        }
                     }
-                    Button {
-                        presentation.toggle()
-                        controlsVisible = true
-                        scheduleHide()
-                    } label: {
-                        Image(systemName: presentation.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 24))
-                            .foregroundColor(.white)
-                            .frame(width: 52, height: 52)
-                            .glassEffect(.regular.interactive(), in: .circle)
+                    glassButton(icon: "gobackward.10", size: 38, fontSize: 18, label: "快退 10 秒") {
+                        seek(by: -10)
                     }
-                    Button { seekBy(10) } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.system(size: 20))
-                            .foregroundColor(.white)
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.interactive(), in: .circle)
+                    playPauseButton
+                    glassButton(icon: "goforward.10", size: 38, fontSize: 18, label: "快进 10 秒") {
+                        seek(by: 10)
+                    }
+                    if presentation.queue.count > 1 {
+                        glassButton(icon: "forward.end.fill", size: 34, fontSize: 14, label: "下一集") {
+                            presentation.next()
+                            scheduleAutoHide()
+                        }
                     }
                 }
-
-                HStack(spacing: 6) {
-                    Button {
-                        speedMenuOpen.toggle()
-                        toolsPanelOpen = false
-                        activeTool = nil
-                    } label: {
-                        Text(rateLabel)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(minWidth: 44, minHeight: 36)
-                            .glassEffect(.regular.interactive(), in: .capsule)
-                    }
-                    Button {
-                        toolsPanelOpen.toggle()
-                        activeTool = nil
-                        speedMenuOpen = false
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 18))
-                            .foregroundColor(.white)
-                            .frame(width: 40, height: 40)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                    }
+                HStack {
+                    Spacer()
+                    speedButton
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 24)
-        .padding(.bottom, 12)
+        .padding(.top, 28)
+        .padding(.bottom, 8)
         .background(
-            LinearGradient(colors: [.clear, Color.black.opacity(0.6)],
+            LinearGradient(colors: [.clear, Color.black.opacity(0.78)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .bottom)
         )
     }
 
-    private var rateLabel: String {
-        let r = presentation.engine.playbackRate
-        return r == floor(r) ? "\(Int(r))x" : String(format: "%gx", r)
+    private var playPauseButton: some View {
+        Button {
+            presentation.toggle()
+            scheduleAutoHide()
+        } label: {
+            Image(systemName: playIcon)
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 50, height: 50)
+                .glassEffect(.regular.interactive(), in: .circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(presentation.isPlaying ? "暂停" : (presentation.engine.isEnded ? "重播" : "播放"))
     }
 
-    // MARK: - 倍速菜单（对齐 .speed-menu）
+    private var playIcon: String {
+        if presentation.engine.isEnded { return "arrow.counterclockwise" }
+        return presentation.isPlaying ? "pause.fill" : "play.fill"
+    }
 
-    private var speedMenu: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                VStack(spacing: 0) {
-                    ForEach(speedRates, id: \.self) { rate in
-                        Button {
-                            presentation.engine.setRate(rate)
-                            speedMenuOpen = false
-                        } label: {
-                            Text(rate == floor(rate) ? "\(Int(rate))x" : String(format: "%gx", rate))
-                                .font(.system(size: 14, weight: presentation.engine.playbackRate == rate ? .semibold : .regular))
-                                .foregroundColor(presentation.engine.playbackRate == rate ? .accent : .white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(presentation.engine.playbackRate == rate ? Color.white.opacity(0.08) : .clear)
-                        }
-                    }
-                }
-                .frame(width: 96)
-                .glassEffect(.regular, in: .rect(cornerRadius: 16))
-                .padding(.trailing, 16)
-                .padding(.bottom, 104)
+    private var speedButton: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.15)) {
+                speedMenuOpen.toggle()
+            }
+        } label: {
+            Text(rateLabel)
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundColor(.white)
+                .frame(minWidth: 46, minHeight: 36)
+                .padding(.horizontal, 4)
+                .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("播放速度 \(rateLabel)")
+    }
+
+    private var rateLabel: String {
+        rateLabel(for: presentation.engine.playbackRate)
+    }
+
+    private func rateLabel(for rate: Float) -> String {
+        rate == floor(rate) ? "\(Int(rate))x" : String(format: "%gx", rate)
+    }
+
+    // MARK: - 居中播放 / 重播
+
+    private var showCenterPlay: Bool {
+        !presentation.isPlaying
+            && !presentation.engine.isBuffering
+            && presentation.engine.errorMessage == nil
+            && !controlsVisible
+    }
+
+    private var centerPlayButton: some View {
+        Button {
+            presentation.toggle()
+            withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+            scheduleAutoHide()
+        } label: {
+            Image(systemName: presentation.engine.isEnded ? "arrow.counterclockwise" : "play.fill")
+                .font(.system(size: 25, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 64, height: 64)
+                .glassEffect(.regular.interactive(), in: .circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(presentation.engine.isEnded ? "重播" : "播放")
+    }
+
+    // MARK: - 加载 / 错误
+
+    private var loadingView: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .tint(.white)
+                .scaleEffect(1.3)
+            Text("正在加载…")
+                .font(.system(size: 14))
+                .foregroundColor(.white)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.35))
+        .allowsHitTesting(false)
+    }
+
+    private func errorView(_ message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 32))
+                .foregroundColor(.yellow)
+            Text(message)
+                .font(.callout)
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button("重试") { presentation.retry() }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                Button("关闭") { closePlayer() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.accent)
             }
         }
-        .background(Color.clear.contentShape(Rectangle()).onTapGesture { speedMenuOpen = false })
+        .padding(24)
+        .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 20))
+        .padding(.horizontal, 24)
     }
 
-    // MARK: - 工具面板（对齐 .tools-panel）
+    // MARK: - HUD
 
-    private var toolsPanel: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                VStack(spacing: 0) {
-                    // 标题栏
-                    HStack {
-                        if activeTool != nil {
-                            Button { activeTool = nil } label: {
-                                Image(systemName: "chevron.left")
-                                    .foregroundColor(.white)
-                                    .frame(width: 38, height: 38)
+    private func hudView(_ hud: PlayerHUD) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: hud.icon)
+                .font(.system(size: 15, weight: .semibold))
+            Text(hud.text)
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: .capsule)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+
+    private func showHUD(icon: String, text: String, duration: Double = 0.8) {
+        hudTimer?.cancel()
+        hud = PlayerHUD(icon: icon, text: text)
+        let work = DispatchWorkItem { hud = nil }
+        hudTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func cancelHUD() {
+        hudTimer?.cancel()
+        hudTimer = nil
+        hud = nil
+    }
+
+    // MARK: - 倍速菜单
+
+    private var speedMenuOverlay: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
+                }
+
+            // 2 列网格：横屏高度只有 ~390pt，8 行竖排会顶出屏幕
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 0), GridItem(.flexible(), spacing: 0)], spacing: 0) {
+                ForEach(speedRates, id: \.self) { rate in
+                    let selected = presentation.engine.playbackRate == rate
+                    Button {
+                        presentation.setRate(rate)
+                        withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
+                        showHUD(icon: "speedometer", text: "倍速 \(rateLabel(for: rate))", duration: 0.7)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(rateLabel(for: rate))
+                                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
                             }
                         }
-                        Text(toolTitle)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button {
-                            toolsPanelOpen = false
-                            activeTool = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .foregroundColor(.white)
-                                .frame(width: 38, height: 38)
-                        }
+                        .foregroundColor(selected ? .accent : .white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(selected ? Color.white.opacity(0.08) : Color.clear)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 46)
-
-                    Divider().background(Color.white.opacity(0.08))
-
-                    ScrollView {
-                        if let tool = activeTool {
-                            toolDetail(tool)
-                        } else {
-                            toolRoot
-                        }
-                    }
-                    .frame(maxHeight: 320)
+                    .buttonStyle(.plain)
                 }
-                .frame(width: 300)
-                .glassEffect(.regular, in: .rect(cornerRadius: 22))
-                .padding(.trailing, 12)
-                .padding(.bottom, 108)
             }
+            .frame(width: 156)
+            .padding(.vertical, 6)
+            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            .padding(.trailing, 16)
+            .padding(.bottom, 148)
+            .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
         }
-        .background(Color.clear.contentShape(Rectangle()).onTapGesture {
-            toolsPanelOpen = false
-            activeTool = nil
-        })
-    }
-
-    private var toolTitle: String {
-        switch activeTool {
-        case .none: return "播放工具"
-        case .audio: return "音轨"
-        case .subtitle: return "字幕"
-        case .queue: return "播放列表"
-        case .aspect: return "画面比例"
-        case .settings: return "播放设置"
-        }
-    }
-
-    // 工具面板根（对齐 .tools-grid + .tools-sections）
-    private var toolRoot: some View {
-        VStack(spacing: 0) {
-            // 三列快捷瓦片
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 6) {
-                toolTile(icon: muted ? "speaker.slash" : "speaker.wave.2", title: muted ? "取消静音" : "静音") {
-                    muted.toggle()
-                    presentation.engine.mediaPlayer.audio?.volume = muted ? 0 : Int32(volume * 100)
-                }
-                toolTile(icon: "camera", title: "截图") {
-                    if let img = presentation.engine.snapshot() {
-                        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-                    }
-                }
-                toolTile(icon: "aspectratio", title: "画面比例") { activeTool = .aspect }
-            }
-            .padding(8)
-
-            toolRow(icon: "captions.bubble", title: "字幕") { activeTool = .subtitle }
-            toolRow(icon: "speaker.wave.2", title: "音轨") { activeTool = .audio }
-            toolRow(icon: "list.bullet", title: "播放列表") { activeTool = .queue }
-            toolRow(icon: "gearshape", title: "播放设置") { activeTool = .settings }
-        }
-    }
-
-    @ViewBuilder
-    private func toolDetail(_ tool: Tool) -> some View {
-        switch tool {
-        case .audio:
-            ForEach(presentation.engine.audioTracks, id: \.index) { track in
-                selectableRow(title: track.name, selected: presentation.engine.currentAudioIndex == track.index) {
-                    presentation.engine.setAudioTrack(index: track.index)
-                }
-            }
-            if presentation.engine.audioTracks.isEmpty {
-                Text("无可用音轨").foregroundColor(.white.opacity(0.5)).font(.caption).padding()
-            }
-        case .subtitle:
-            selectableRow(title: "关闭", selected: presentation.engine.currentSubtitleIndex == -1) {
-                presentation.engine.setSubtitleTrack(index: -1)
-            }
-            ForEach(presentation.engine.subtitleTracks, id: \.index) { track in
-                selectableRow(title: track.name, selected: presentation.engine.currentSubtitleIndex == track.index) {
-                    presentation.engine.setSubtitleTrack(index: track.index)
-                }
-            }
-        case .queue:
-            ForEach(Array(presentation.queue.enumerated()), id: \.element.id) { index, item in
-                selectableRow(title: item.name, selected: index == presentation.currentQueueIndex) {
-                    presentation.playAt(index: index)
-                    toolsPanelOpen = false
-                }
-            }
-        case .aspect:
-            ForEach(aspectOptions, id: \.0) { key, label in
-                selectableRow(title: label, selected: presentation.aspectMode == key) {
-                    presentation.aspectMode = key
-                }
-            }
-        case .settings:
-            VStack(alignment: .leading, spacing: 10) {
-                Text("双击快进/后退：±10 秒")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.7))
-                Text("横滑：快进退；竖滑：左音量 / 右亮度")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.7))
-                Text("倍速：点底栏右侧 \(rateLabel)")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.7))
-            }
-            .padding()
-        }
-    }
-
-    private func toolTile(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 20))
-                Text(title).font(.system(size: 11))
-            }
-            .foregroundColor(.white.opacity(0.94))
-            .frame(maxWidth: .infinity, minHeight: 62)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-        }
-    }
-
-    private func toolRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .frame(width: 32, height: 32)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                Text(title).frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right").font(.system(size: 12))
-            }
-            .foregroundColor(.white)
-            .font(.system(size: 14))
-            .padding(.horizontal, 8)
-            .frame(minHeight: 40)
-        }
-    }
-
-    private func selectableRow(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if selected {
-                    Image(systemName: "checkmark")
-                }
-            }
-            .foregroundColor(selected ? .accent : .white)
-            .font(.system(size: 14, weight: selected ? .semibold : .regular))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 38)
-            .background(selected ? Color.white.opacity(0.08) : .clear)
-        }
+        .transition(.opacity)
     }
 
     // MARK: - 手势
@@ -576,104 +438,433 @@ struct PlayerView: View {
                     guard abs(dx) > 12 || abs(dy) > 12 else { return }
                     dragAxis = abs(dx) > abs(dy) * 1.4 ? .horizontal : .vertical
                     dragStartTime = presentation.displayTime
-                    dragStartVolume = volume
+                    dragStartVolume = presentation.engine.volume
                     dragStartBrightness = UIScreen.main.brightness
-                    lastSeekAt = 0
+                    cancelAutoHide()
+                    speedMenuOpen = false
                 }
                 guard let axis = dragAxis else { return }
                 let width = max(1, UIScreen.main.bounds.width)
 
                 switch axis {
                 case .horizontal:
-                    // 横滑只更新预览，松手才 seek：连续驱动 VLC 会卡死+弹回
-                    let target = max(0, dragStartTime + Double(value.translation.width) / Double(width) * 120)
+                    // 横滑只更新预览，松手才 seek：连续驱动 VLC 会卡死
+                    let duration = presentation.engine.duration
+                    var target = max(0, dragStartTime + Double(value.translation.width) / Double(width) * 120)
+                    if duration > 1 { target = min(target, max(0, duration - 0.5)) }
                     seekPreview = target
-                    seekingFlash = true
+                    showHUD(icon: "arrow.left.and.right",
+                            text: "\(timeText(target)) / \(Formatters.duration(duration > 0 ? duration : nil))",
+                            duration: 10)
                 case .vertical:
                     let dy = Double(value.translation.height)
                     if value.location.x < width / 2 {
-                        volume = min(1, max(0, dragStartVolume - dy / 600))
-                        presentation.engine.mediaPlayer.audio?.volume = Int32(volume * 100)
+                        let newVolume = min(1, max(0, dragStartVolume - dy / 600))
+                        presentation.setVolume(newVolume)
+                        showHUD(icon: newVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                text: "音量 \(Int(newVolume * 100))%",
+                                duration: 10)
                     } else {
-                        brightness = min(1, max(0, dragStartBrightness - dy / 600))
-                        UIScreen.main.brightness = brightness
+                        let newBrightness = min(1, max(0, dragStartBrightness - dy / 600))
+                        UIScreen.main.brightness = newBrightness
+                        showHUD(icon: "sun.max.fill",
+                                text: "亮度 \(Int(newBrightness * 100))%",
+                                duration: 10)
                     }
                 }
-                scheduleHide()
             }
             .onEnded { _ in
                 if dragAxis == .horizontal, let target = seekPreview {
-                    presentation.engine.seek(to: target)
+                    presentation.seek(to: target)
                 }
                 dragAxis = nil
                 seekPreview = nil
-                lastSeekAt = 0
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekingFlash = false }
-                scheduleHide()
+                if let current = hud {
+                    showHUD(icon: current.icon, text: current.text, duration: 0.6)
+                }
+                scheduleAutoHide()
             }
-    }
-
-    private func closePlayer() {
-        presentation.close()
-        onClose?()
-        dismiss()
     }
 
     private func handleDoubleTap(at location: CGPoint) {
         let width = max(1, UIScreen.main.bounds.width)
-        controlsVisible = true
         if location.x < width * 0.33 {
-            seekBy(-10)
+            seek(by: -10)
         } else if location.x > width * 0.66 {
-            seekBy(10)
+            seek(by: 10)
         } else {
             presentation.toggle()
+            scheduleAutoHide()
         }
-        scheduleHide()
     }
 
-    private func seekBy(_ delta: Double) {
-        presentation.engine.seekRelative(delta)
-        seekingFlash = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { seekingFlash = false }
+    private func seek(by delta: Double) {
+        let duration = presentation.engine.duration
+        var target = max(0, presentation.displayTime + delta)
+        if duration > 1 { target = min(target, max(0, duration - 0.5)) }
+        presentation.seek(to: target)
+        let icon = delta >= 0 ? "goforward.10" : "gobackward.10"
+        let action = delta >= 0 ? "快进 \(Int(abs(delta))) 秒" : "快退 \(Int(abs(delta))) 秒"
+        showHUD(icon: icon,
+                text: duration > 0 ? "\(action) · \(timeText(target))" : action,
+                duration: 0.8)
+        scheduleAutoHide()
     }
+
+    private func timeText(_ value: Double) -> String {
+        value <= 0 ? "00:00" : Formatters.duration(value)
+    }
+
+    // MARK: - 控制显隐 / 收藏 / 退出
 
     private func toggleControls() {
         withAnimation(.easeInOut(duration: 0.2)) { controlsVisible.toggle() }
         if controlsVisible {
-            scheduleHide()
+            scheduleAutoHide()
         } else {
-            controlsTimer?.cancel()
+            cancelAutoHide()
             speedMenuOpen = false
-            toolsPanelOpen = false
-            activeTool = nil
         }
     }
 
-    private func scheduleHide() {
+    private func scheduleAutoHide() {
         controlsTimer?.cancel()
-        guard presentation.engine.isPlaying else { return }
+        guard presentation.isPlaying, !showingTools, !speedMenuOpen, !scrubbing, dragAxis == nil else { return }
         let work = DispatchWorkItem {
-            withAnimation(.easeInOut(duration: 0.3)) { self.controlsVisible = false }
+            guard presentation.isPlaying, !showingTools, !speedMenuOpen, !scrubbing, dragAxis == nil else { return }
+            withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
         }
         controlsTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+    }
+
+    private func cancelAutoHide() {
+        controlsTimer?.cancel()
+        controlsTimer = nil
+    }
+
+    private func toggleFavorite() {
+        let video = presentation.currentVideo
+        favorites.toggle(video)
+        let on = favorites.isFavorite(video)
+        showHUD(icon: on ? "star.fill" : "star", text: on ? "已收藏" : "已取消收藏", duration: 0.8)
+    }
+
+    private func glassButton(icon: String,
+                             size: CGFloat = 40,
+                             fontSize: CGFloat = 17,
+                             tint: Color = .white,
+                             label: String? = nil,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: fontSize, weight: .medium))
+                .foregroundColor(tint)
+                .frame(width: size, height: size)
+                .glassEffect(.regular.interactive(), in: .circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label ?? icon)
+    }
+
+    private func minimizePlayer() {
+        cancelAutoHide()
+        cancelHUD()
+        if let onMinimize {
+            onMinimize()
+        } else {
+            presentation.handleMinimize()
+            dismiss()
+        }
+    }
+
+    private func closePlayer() {
+        cancelAutoHide()
+        cancelHUD()
+        if let onClose {
+            onClose()
+        } else {
+            presentation.close()
+            dismiss()
+        }
+    }
+}
+
+// MARK: - HUD 模型
+
+struct PlayerHUD: Equatable {
+    let icon: String
+    let text: String
+}
+
+// MARK: - 进度条（时间标签 + 拖动预览；松手才 seek）
+
+struct PlayerProgressBar: View {
+    let time: Double
+    let duration: Double
+    var onSeek: (Double) -> Void
+    var onScrubbingChanged: (Bool) -> Void = { _ in }
+
+    @State private var dragging = false
+    @State private var dragTime: Double = 0
+
+    private var total: Double { max(duration, 1) }
+    private var canSeek: Bool { duration > 1 }
+    private var displayTime: Double {
+        if dragging { return dragTime }
+        if time.isFinite, time > 0 { return min(time, total) }
+        return 0
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(timeText(displayTime))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.92))
+                Spacer()
+                Text(duration > 0 ? Formatters.duration(duration) : "--:--")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.7))
+            }
+
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                let pct = min(1, max(0, displayTime / total))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: 4)
+                    Capsule()
+                        .fill(Color.accent)
+                        .frame(width: width * pct, height: 4)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: dragging ? 16 : 12, height: dragging ? 16 : 12)
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                        .position(x: width * pct, y: geo.size.height / 2)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard canSeek else { return }
+                            if !dragging {
+                                dragging = true
+                                onScrubbingChanged(true)
+                            }
+                            let x = min(max(0, value.location.x), width)
+                            dragTime = Double(x / width) * total
+                        }
+                        .onEnded { value in
+                            guard canSeek else { return }
+                            let x = min(max(0, value.location.x), width)
+                            let target = Double(x / width) * total
+                            dragTime = target
+                            dragging = false
+                            onScrubbingChanged(false)
+                            onSeek(target)
+                        }
+                )
+                .allowsHitTesting(canSeek)
+            }
+            .frame(height: 24)
+        }
+    }
+
+    private func timeText(_ value: Double) -> String {
+        value <= 0 ? "00:00" : Formatters.duration(value)
+    }
+}
+
+// MARK: - 播放设置 Sheet
+
+struct PlayerToolsSheet: View {
+    @ObservedObject var presentation: PlayerPresentation
+    var onClosePlayback: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var snapshotMessage: String?
+
+    private struct AspectOption: Identifiable {
+        let id: String
+        let label: String
+    }
+
+    private let aspectOptions: [AspectOption] = [
+        AspectOption(id: "auto", label: "自动"),
+        AspectOption(id: "16:9", label: "16:9"),
+        AspectOption(id: "4:3", label: "4:3"),
+        AspectOption(id: "fill", label: "填充")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("播放") {
+                    HStack(spacing: 12) {
+                        Image(systemName: presentation.engine.isMuted || presentation.engine.volume <= 0.001
+                              ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .foregroundColor(.textSecondary)
+                            .frame(width: 22)
+                        Slider(value: Binding(
+                            get: { presentation.engine.volume },
+                            set: { presentation.setVolume($0) }
+                        ), in: 0...1)
+                        Button {
+                            presentation.toggleMute()
+                        } label: {
+                            Text(presentation.engine.isMuted ? "取消静音" : "静音")
+                                .font(.system(size: 13))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+
+                    Picker("画面比例", selection: Binding(
+                        get: { presentation.aspectMode },
+                        set: { presentation.setAspectMode($0) }
+                    )) {
+                        ForEach(aspectOptions) { option in
+                            Text(option.label).tag(option.id)
+                        }
+                    }
+
+                    Button {
+                        captureSnapshot()
+                    } label: {
+                        HStack {
+                            Label("截图保存到相册", systemImage: "camera")
+                            Spacer()
+                            if let snapshotMessage {
+                                Text(snapshotMessage)
+                                    .font(.caption)
+                                    .foregroundColor(.textSecondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("音轨") {
+                    if presentation.engine.audioTracks.isEmpty {
+                        Text("无可用音轨")
+                            .font(.caption)
+                            .foregroundColor(.textSecondary)
+                    } else {
+                        ForEach(presentation.engine.audioTracks, id: \.index) { track in
+                            selectableRow(title: track.name,
+                                          selected: presentation.engine.currentAudioIndex == track.index) {
+                                presentation.engine.setAudioTrack(index: track.index)
+                            }
+                        }
+                    }
+                }
+
+                Section("字幕") {
+                    selectableRow(title: "关闭",
+                                  selected: presentation.engine.currentSubtitleIndex == -1) {
+                        presentation.engine.setSubtitleTrack(index: -1)
+                    }
+                    if presentation.engine.subtitleTracks.isEmpty {
+                        Text("无可用字幕")
+                            .font(.caption)
+                            .foregroundColor(.textSecondary)
+                    } else {
+                        ForEach(presentation.engine.subtitleTracks, id: \.index) { track in
+                            selectableRow(title: track.name,
+                                          selected: presentation.engine.currentSubtitleIndex == track.index) {
+                                presentation.engine.setSubtitleTrack(index: track.index)
+                            }
+                        }
+                    }
+                }
+
+                Section("播放列表（\(presentation.queue.count)）") {
+                    ForEach(Array(presentation.queue.enumerated()), id: \.element.id) { index, item in
+                        selectableRow(title: item.name,
+                                      selected: index == presentation.currentQueueIndex) {
+                            presentation.playAt(index: index)
+                            dismiss()
+                        }
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            onClosePlayback()
+                        }
+                    } label: {
+                        Label("停止播放并退出", systemImage: "stop.fill")
+                    }
+                }
+            }
+            .navigationTitle("播放设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func selectableRow(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if selected {
+                    Image(systemName: "checkmark")
+                }
+            }
+            .foregroundColor(selected ? .accent : .textPrimary)
+            .font(.system(size: 14, weight: selected ? .semibold : .regular))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func captureSnapshot() {
+        snapshotMessage = "处理中…"
+        presentation.captureSnapshot { ok in
+            snapshotMessage = ok ? "已保存" : "失败"
+        }
     }
 }
 
 // MARK: - VLC 视频视图（UIViewRepresentable）
 
+final class VLCVideoContainerView: UIView {
+    var onSizeChange: ((CGSize) -> Void)?
+    private var lastSize: CGSize = .zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = bounds.size
+        guard size.width > 0, size.height > 0, size != lastSize else { return }
+        lastSize = size
+        onSizeChange?(size)
+    }
+}
+
 struct VLCVideoViewRepresentable: UIViewRepresentable {
     let player: PlayerEngine
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+    func makeUIView(context: Context) -> VLCVideoContainerView {
+        let view = VLCVideoContainerView(frame: .zero)
         view.backgroundColor = .black
+        view.onSizeChange = { [weak player] size in
+            DispatchQueue.main.async {
+                player?.updateViewSize(size)
+            }
+        }
         player.mediaPlayer.drawable = view
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: VLCVideoContainerView, context: Context) {
         // 每 0.5s 进度刷新都会触发 updateUIView；重复 setDrawable 会重建视频输出，
         // 导致播放卡顿/黑屏，只在 drawable 变化时赋值。
         if (player.mediaPlayer.drawable as? UIView) !== uiView {

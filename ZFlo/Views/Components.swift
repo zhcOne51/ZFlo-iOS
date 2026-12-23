@@ -39,6 +39,7 @@ final class FavoriteService: ObservableObject {
 
 extension Notification.Name {
     static let zfloFavoritesDidChange = Notification.Name("zfloFavoritesDidChange")
+    static let zfloPlaybackDidClose = Notification.Name("zfloPlaybackDidClose")
 }
 
 // MARK: - 封面地址归一化（对齐 SourcesView.jsx absoluteCoverUrl）
@@ -56,13 +57,88 @@ enum CoverURL {
     }
 }
 
+// MARK: - 缩略图加载（本地截帧 / 远程封面统一入口）
+
+@MainActor
+enum VideoThumbnailLoader {
+    static func load(_ video: VideoFile) async -> UIImage? {
+        if video.isSource {
+            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return nil }
+            if let cached = RemoteImageService.shared.cachedImage(for: raw) { return cached }
+            return await RemoteImageService.shared.image(for: raw, referer: video.referer)
+        }
+        if let cached = ThumbnailService.shared.thumbURL(for: video) {
+            return UIImage(contentsOfFile: cached.path)
+        }
+        return await withCheckedContinuation { continuation in
+            // thumbnail(for:completion:) 若命中缓存会直接返回 URL 且不回调 completion；
+            // 两种情况都必须 resume，否则 continuation 永不返回（视图一直占位）。
+            let immediate = ThumbnailService.shared.thumbnail(for: video) { url in
+                let image = url.flatMap { UIImage(contentsOfFile: $0.path) }
+                continuation.resume(returning: image)
+            }
+            if let immediate {
+                continuation.resume(returning: UIImage(contentsOfFile: immediate.path))
+            }
+        }
+    }
+}
+
+/// 统一的封面视图：远程封面走缓存 + Referer，本地视频走 AVFoundation 截帧。
+/// 所有卡片 / 继续观看 / mini 播放条 / 源条目共用，避免重复写加载逻辑。
+struct VideoThumbnail: View {
+    let video: VideoFile
+    var iconSize: CGFloat = 30
+    var placeholderIcon: String = "film"
+    @State private var image: UIImage?
+    @State private var loadedID: String?
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.surfaceElevated
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                } else {
+                    Image(systemName: placeholderIcon)
+                        .font(.system(size: iconSize))
+                        .foregroundColor(.textTertiary.opacity(0.5))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                }
+            }
+        }
+        .task(id: video.id) {
+            if loadedID != video.id { image = nil }
+            let loaded = await VideoThumbnailLoader.load(video)
+            guard !Task.isCancelled else { return }
+            image = loaded
+            loadedID = video.id
+        }
+    }
+}
+
+// MARK: - 搜索高亮（卡片与搜索建议共用）
+
+func highlightedText(_ text: String, query: String, bold: Bool = false) -> Text {
+    let q = query.trimmingCharacters(in: .whitespaces)
+    guard !q.isEmpty, let range = text.range(of: q, options: .caseInsensitive) else {
+        return Text(text)
+    }
+    let match = Text(String(text[range])).foregroundColor(.accent)
+    let highlighted = bold ? match.bold() : match
+    return Text(String(text[..<range.lowerBound])) + highlighted + Text(String(text[range.upperBound...]))
+}
+
 // MARK: - 视频卡片（照抄 .vh-card + .vh-scard）
 
 struct VideoCard: View {
     let video: VideoFile
     var highlight: String = ""
 
-    @State private var thumb: UIImage?
     @State private var showingPlaylistPicker = false
     @ObservedObject private var favorites = FavoriteService.shared
 
@@ -70,25 +146,7 @@ struct VideoCard: View {
         VStack(alignment: .leading, spacing: 0) {
             // ── 封面：16:10、bg-tertiary 底、右下角标、底部进度条 ──
             ZStack(alignment: .bottomTrailing) {
-                Color.surfaceElevated
-
-                GeometryReader { geo in
-                    if let thumb {
-                        // 必须显式给定容器尺寸再裁剪：只写 aspectRatio(.fill) 而不设 frame，
-                        // 图片会按自身比例撑出容器，相邻卡片互相重叠
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    } else {
-                        // 占位：无封面/加载失败时显示居中胶片图标（对齐 .ph-icon）
-                        Image(systemName: "film")
-                            .font(.system(size: 30))
-                            .foregroundColor(.textTertiary.opacity(0.5))
-                            .frame(width: geo.size.width, height: geo.size.height)
-                    }
-                }
+                VideoThumbnail(video: video)
 
                 // 跨源合并角标（左上）：variants > 1 时显示「N 源」
                 if let variants = video.variants, variants.count > 1 {
@@ -125,7 +183,7 @@ struct VideoCard: View {
 
             // ── 元信息：标题固定两行 + 副信息行（对齐 .vh-card .meta）──
             VStack(alignment: .leading, spacing: 3) {
-                highlightedName
+                highlightedText(video.name, query: highlight, bold: true)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.textPrimary)
                     .lineLimit(2)
@@ -157,7 +215,6 @@ struct VideoCard: View {
         .background(Color.surface)
         .clipShape(RoundedRectangle(cornerRadius: Thumb.corner, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: Thumb.corner, style: .continuous))
-        .task(id: video.id) { await loadThumb() }
         .contextMenu {
             Button {
                 favorites.toggle(video)
@@ -191,19 +248,6 @@ struct VideoCard: View {
         }
     }
 
-    // 标题搜索高亮（对齐 VideoCard.jsx nameHtml：命中片段 accent 加粗）
-    private var highlightedName: Text {
-        let name = video.name
-        let q = highlight.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty,
-              let range = name.range(of: q, options: .caseInsensitive) else {
-            return Text(name)
-        }
-        return Text(String(name[..<range.lowerBound]))
-            + Text(String(name[range])).foregroundColor(.accent).bold()
-            + Text(String(name[range.upperBound...]))
-    }
-
     private var formatLabel: String? {
         let ext = video.extension.trimmingCharacters(in: .whitespaces)
         if !ext.isEmpty {
@@ -228,60 +272,98 @@ struct VideoCard: View {
             .padding(.vertical, 2)
             .background(Color.badgeBackground, in: RoundedRectangle(cornerRadius: 6))
     }
+}
 
-    private func loadThumb() async {
-        // 源视频：远程封面（vod_pic），地址先归一化再带 Referer 请求
-        if video.isSource {
-            guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return }
-            if let cached = RemoteImageService.shared.cachedImage(for: raw) {
-                thumb = cached
-                return
-            }
-            let image = await RemoteImageService.shared.image(for: raw, referer: video.referer)
-            if let image { thumb = image }
-            return
-        }
-        // 本地视频：AVFoundation 截帧
-        if let cached = ThumbnailService.shared.thumbURL(for: video) {
-            thumb = UIImage(contentsOfFile: cached.path)
-            return
-        }
-        await withCheckedContinuation { continuation in
-            _ = ThumbnailService.shared.thumbnail(for: video) { url in
-                DispatchQueue.main.async {
-                    if let url { thumb = UIImage(contentsOfFile: url.path) }
-                    continuation.resume()
+// MARK: - 网格内容（只负责 LazyVGrid，方便外层控制 ScrollView / 滚动位置）
+
+struct VideoGridContent: View {
+    let videos: [VideoFile]
+    let width: CGFloat
+    let onPlay: (VideoFile) -> Void
+    var highlight: String = ""
+    var onItemAppear: ((Int) -> Void)? = nil
+
+    var body: some View {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
+                           count: GridSpec.columns(for: width)),
+            spacing: GridSpec.gap
+        ) {
+            ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                Button { onPlay(video) } label: {
+                    VideoCard(video: video, highlight: highlight)
                 }
+                .buttonStyle(.plain)
+                .onAppear { onItemAppear?(index) }
             }
         }
+        .padding(GridSpec.padding)
     }
 }
 
 // MARK: - 网格（照抄 .vh-grid：2 列起步、gap 12、按宽度加列）
 
+/// 通用网格滚动容器：媒体库 / 片源 / 搜索 / 播放列表共用。
+/// header / footer 用 AnyView 传，避免每个页面重复写 ScrollView + LazyVGrid。
 struct VideoGrid: View {
     let videos: [VideoFile]
     let onPlay: (VideoFile) -> Void
     var highlight: String = ""
+    var onRefresh: (() async -> Void)? = nil
+    var onItemAppear: ((Int) -> Void)? = nil
+    var header: AnyView? = nil
+    var footer: AnyView? = nil
 
     var body: some View {
         GeometryReader { geo in
-            ScrollView {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
-                                   count: GridSpec.columns(for: geo.size.width)),
-                    spacing: GridSpec.gap
-                ) {
-                    ForEach(videos, id: \.id) { video in
-                        Button { onPlay(video) } label: {
-                            VideoCard(video: video, highlight: highlight)
-                        }
-                        .buttonStyle(.plain)
-                    }
+            Group {
+                if let onRefresh {
+                    scrollView(width: geo.size.width).refreshable { await onRefresh() }
+                } else {
+                    scrollView(width: geo.size.width)
                 }
-                .padding(GridSpec.padding)
             }
         }
+    }
+
+    private func scrollView(width: CGFloat) -> some View {
+        ScrollView {
+            if let header { header }
+            VideoGridContent(videos: videos,
+                             width: width,
+                             onPlay: onPlay,
+                             highlight: highlight,
+                             onItemAppear: onItemAppear)
+            if let footer { footer }
+        }
+    }
+}
+
+// MARK: - 网格底部状态（加载中 / 上滑加载更多 / 已经到底了）
+
+struct GridFooter: View {
+    let loading: Bool
+    let hasMore: Bool
+    var loadingText: String = "正在加载…"
+    var moreText: String = "上滑加载更多"
+    var endText: String = "已经到底了"
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Spacer()
+            if loading {
+                ProgressView()
+                Text(loadingText)
+            } else if hasMore {
+                Text(moreText)
+            } else {
+                Text(endText)
+            }
+            Spacer()
+        }
+        .font(.system(size: 12))
+        .foregroundColor(.textTertiary)
+        .padding(.vertical, 16)
     }
 }
 

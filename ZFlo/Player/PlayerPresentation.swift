@@ -1,7 +1,10 @@
 import SwiftUI
 import Combine
+import UIKit
+import Photos
 
-/// 播放会话（供 RootView 的 mini bar + fullScreenCover）
+/// 播放会话（供 RootView 的全屏播放器 + mini 播放条共享）
+/// 全屏收起后对象仍存活，播放不中断；只有 close() 才真正停止并释放。
 final class PlayerPresentation: ObservableObject, Identifiable {
     let id = UUID()
     let video: VideoFile
@@ -20,25 +23,40 @@ final class PlayerPresentation: ObservableObject, Identifiable {
     private var securityAccess: PlaybackAccess?
     private var watchStart: Date?
     private var hasStarted = false
-    /// seek 后 0.35s 内用本地时间，屏蔽 VLC 回读的旧位置，进度条/时间不闪回
-    private var seekOverride: (time: Double, until: Date)?
+    private(set) var isClosed = false
+    private var lastNowPlayingUpdate = Date.distantPast
 
-    /// UI 显示用时间：seek 后立即跟手，不被 VLC 0.5s 回读覆盖
-    var displayTime: Double {
-        if let override = seekOverride, Date() < override.until {
-            return override.time
-        }
-        return engine.currentTime
-    }
+    /// 显示时间直接取引擎的 currentTime：seek 未结算期间引擎内部保持目标值，
+    /// 不再需要单独的 seekOverride 时间窗口（两套超时不一致正是闪回原因之一）。
+    var displayTime: Double { engine.currentTime }
 
     var currentQueueIndex: Int { queueIndex }
 
+    /// 当前播放条目（自动连播切集后会变化；封面/收藏/复用判断都要用它）
+    var currentVideo: VideoFile { queue[queueIndex] }
+
     init(video: VideoFile, queue: [VideoFile]) {
         self.video = video
-        self.queue = queue.isEmpty ? [video] : queue
+        // 选源线路或在线搜索结果可能不在传入队列中：此时把当前视频插到队首，
+        // 避免 queueIndex 回退到 0 导致「点 A 集播成第一集」。
+        let containsVideo = queue.contains { item in
+            item.id == video.id
+                || item.path == video.path
+                || (video.networkUrl != nil && item.networkUrl == video.networkUrl)
+        }
+        let resolvedQueue: [VideoFile]
+        if queue.isEmpty {
+            resolvedQueue = [video]
+        } else if containsVideo {
+            resolvedQueue = queue
+        } else {
+            resolvedQueue = [video] + queue
+        }
+        self.queue = resolvedQueue
         self.title = video.name
-        self.queueIndex = self.queue.firstIndex(where: { $0.id == video.id })
-            ?? self.queue.firstIndex(where: { $0.path == video.path })
+        self.queueIndex = resolvedQueue.firstIndex(where: { $0.id == video.id })
+            ?? resolvedQueue.firstIndex(where: { $0.path == video.path })
+            ?? resolvedQueue.firstIndex(where: { video.networkUrl != nil && $0.networkUrl == video.networkUrl })
             ?? 0
 
         engine.onProgress = { [weak self] time, duration in
@@ -47,46 +65,63 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         engine.onEnded = { [weak self] in
             self?.handleEnded()
         }
+        engine.onSeek = { [weak self] _ in
+            self?.updateNowPlaying()
+        }
 
         // 让 PlayerView / RootView 能收到 engine 内部状态变化
         engine.objectWillChange
             .sink { [weak self] _ in
-                // seek 瞬间 engine.currentTime 已被改成目标值，但 VLC 回读的旧位置
-                // 可能在下一次 tick 又把它刷回去——用 seekOverride 顶住这个窗口
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
-
-        engine.onSeek = { [weak self] target in
-            guard let self else { return }
-            self.seekOverride = (time: target, until: Date().addingTimeInterval(0.35))
-            self.objectWillChange.send()
-        }
 
         engine.$currentTime
             .combineLatest(engine.$duration)
             .sink { [weak self] time, duration in
                 guard let self else { return }
                 self.progress = duration > 0 ? min(1, max(0, time / duration)) : 0
+                // 锁屏进度每秒同步一次，避免只在保存进度时更新
+                if Date().timeIntervalSince(self.lastNowPlayingUpdate) >= 1.0 {
+                    self.lastNowPlayingUpdate = Date()
+                    self.updateNowPlaying()
+                }
             }
             .store(in: &cancellables)
 
         engine.$isPlaying
             .sink { [weak self] playing in
-                self?.isPlaying = playing
+                guard let self else { return }
+                self.isPlaying = playing
+                if playing {
+                    if self.watchStart == nil { self.watchStart = Date() }
+                } else {
+                    // 暂停 / 结束 / 切集 / 关闭时立即结算观看时长
+                    self.flushWatchTime()
+                }
+                self.updateNowPlaying()
             }
             .store(in: &cancellables)
 
-        NowPlayingBridge.shared.bind(engine: engine)
+        NowPlayingBridge.shared.bind(
+            engine: engine,
+            onNext: self.queue.count > 1 ? { [weak self] in self?.next() } : nil,
+            onPrevious: self.queue.count > 1 ? { [weak self] in self?.previousOrRestart() } : nil
+        )
     }
 
     deinit {
+        flushWatchTime()
         securityAccess?.stop()
         engine.detach()
+        NowPlayingBridge.shared.unbind(engine: engine)
     }
 
+    // MARK: - 生命周期
+
     func startPlayback() {
-        // 从 mini bar 重新展开全屏时不要重新起播
+        guard !isClosed else { return }
+        // 从 mini 条重新展开全屏时不要重新起播
         guard !hasStarted else {
             isMiniVisible = true
             updateNowPlaying()
@@ -99,46 +134,106 @@ final class PlayerPresentation: ObservableObject, Identifiable {
     }
 
     func retry() {
+        guard !isClosed else { return }
         hasStarted = true
         play(queue[queueIndex], fromStart: false)
         isMiniVisible = true
         updateNowPlaying()
     }
 
+    /// 全屏收起为 mini 条：保存进度但不停止播放
+    func handleMinimize() {
+        guard !isClosed else { return }
+        isMiniVisible = true
+        engine.saveProgress()
+        updateNowPlaying()
+    }
+
+    // MARK: - 播放控制
+
     func toggle() {
+        guard !isClosed else { return }
         engine.togglePlayPause()
         updateNowPlaying()
     }
 
+    func seek(to seconds: Double) {
+        engine.seek(to: seconds)
+    }
+
+    func seekRelative(_ delta: Double) {
+        engine.seekRelative(delta)
+    }
+
+    func setRate(_ rate: Float) {
+        engine.setRate(rate)
+        updateNowPlaying()
+    }
+
+    func setAspectMode(_ mode: String) {
+        aspectMode = mode
+        engine.setAspectMode(mode)
+    }
+
+    func setVolume(_ value: Double) {
+        engine.setVolume(value)
+    }
+
+    func setMuted(_ muted: Bool) {
+        engine.setMuted(muted)
+    }
+
+    func toggleMute() {
+        engine.toggleMute()
+    }
+
     func next() {
         guard queue.count > 1 else { return }
-        queueIndex = (queueIndex + 1) % queue.count
-        playCurrent()
+        select(index: (queueIndex + 1) % queue.count)
     }
 
     func previous() {
         guard queue.count > 1 else { return }
-        queueIndex = (queueIndex - 1 + queue.count) % queue.count
+        select(index: (queueIndex - 1 + queue.count) % queue.count)
+    }
+
+    /// 播过 3 秒以上时「上一集」先回到本集开头（常见播放器行为）
+    func previousOrRestart() {
+        if engine.currentTime > 3 || queue.count <= 1 {
+            engine.seek(to: 0)
+        } else {
+            previous()
+        }
+    }
+
+    /// 播放列表里点某一集直接切换
+    func playAt(index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        if index == queueIndex {
+            engine.seek(to: 0)
+            return
+        }
+        select(index: index)
+    }
+
+    private func select(index: Int) {
+        guard index >= 0, index < queue.count else { return }
+        // 切集前把当前进度落库（用旧 queueIndex），避免丢掉最近 5 秒
+        engine.saveProgress()
+        flushWatchTime()
+        queueIndex = index
         playCurrent()
     }
 
     private func handleEnded() {
-        guard queue.count > 1 else { return }
-        queueIndex = (queueIndex + 1) % queue.count
-        playCurrent()
+        guard queue.count > 1, !isClosed else { return }
+        select(index: (queueIndex + 1) % queue.count)
     }
 
     private func playCurrent() {
         hasStarted = true
         play(queue[queueIndex], fromStart: true)
         updateNowPlaying()
-    }
-
-    /// 播放列表里点某一集直接切换
-    func playAt(index: Int) {
-        guard index >= 0, index < queue.count else { return }
-        queueIndex = index
-        playCurrent()
     }
 
     private func play(_ item: VideoFile, fromStart: Bool) {
@@ -179,18 +274,20 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         title = item.name
     }
 
+    // MARK: - 进度 / 统计
+
+    private func flushWatchTime() {
+        guard let start = watchStart else { return }
+        let seconds = Date().timeIntervalSince(start)
+        watchStart = nil
+        guard seconds >= StatsService.minWatchSeconds else { return }
+        let item = queue[queueIndex]
+        let key = item.isSource ? (item.networkUrl ?? item.path) : item.path
+        StatsService.shared.record(videoKey: key, name: item.name, watchSeconds: seconds)
+    }
+
     func saveProgress(time: Double, duration: Double) {
         let item = queue[queueIndex]
-        // 统计：从播放开始累计真实观看时长
-        if engine.isPlaying {
-            if watchStart == nil { watchStart = Date() }
-        } else if let start = watchStart {
-            let seconds = Date().timeIntervalSince(start)
-            StatsService.shared.record(videoKey: item.isSource ? (item.networkUrl ?? item.path) : item.path,
-                                       name: item.name,
-                                       watchSeconds: seconds)
-            watchStart = nil
-        }
         let key = item.isSource ? (item.networkUrl ?? item.path) : item.path
         // 最后 10 秒不写续播点：否则下次打开会从结尾开始
         let storedPosition = (duration > 0 && time >= duration - 10) ? 0 : time
@@ -216,30 +313,52 @@ final class PlayerPresentation: ObservableObject, Identifiable {
     }
 
     func updateNowPlaying() {
+        // 关闭后 engine 的定时器/Combine 仍可能在 0.45s 释放窗口内触发，
+        // 不能把已清空的锁屏 Now Playing 信息又写回去
+        guard !isClosed else { return }
         NowPlayingBridge.shared.updateNowPlaying(
             title: title,
             duration: engine.duration,
             elapsed: engine.currentTime,
-            rate: engine.isPlaying ? 1 : 0
+            rate: engine.isPlaying ? Double(engine.playbackRate) : 0
         )
     }
 
-    func close() {
-        // 结算观看时长
-        if let start = watchStart {
-            let seconds = Date().timeIntervalSince(start)
-            let item = queue[queueIndex]
-            StatsService.shared.record(videoKey: item.isSource ? (item.networkUrl ?? item.path) : item.path,
-                                       name: item.name,
-                                       watchSeconds: seconds)
-            watchStart = nil
+    // MARK: - 截图
+
+    func captureSnapshot(completion: @escaping (Bool) -> Void) {
+        engine.captureSnapshot { image in
+            guard let image else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    DispatchQueue.main.async { completion(false) }
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }) { success, _ in
+                    DispatchQueue.main.async { completion(success) }
+                }
+            }
         }
-        engine.saveProgress()
+    }
+
+    // MARK: - 关闭
+
+    func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        flushWatchTime()
         isMiniVisible = false
         hasStarted = false
         engine.stop()
         securityAccess?.stop()
         securityAccess = nil
+        NowPlayingBridge.shared.unbind(engine: engine)
         NowPlayingBridge.shared.clearNowPlaying()
+        NotificationCenter.default.post(name: .zfloPlaybackDidClose, object: nil)
     }
 }

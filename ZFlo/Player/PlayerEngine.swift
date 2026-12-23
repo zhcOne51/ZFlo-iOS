@@ -7,15 +7,18 @@ import VLCKit
 #endif
 import Combine
 
-/// VLC 播放器封装：状态机 + 事件桥接
+/// VLC 播放器封装：状态机 + 事件桥接 + 稳定的 seek 状态机。
 /// 对标 mobile-web/player.js 的 playerController（去掉了局域网会话概念，本地直播）
 final class PlayerEngine: NSObject, ObservableObject {
     @Published var isPlaying = false
+    @Published var isBuffering = false
+    @Published var isEnded = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var errorMessage: String?
     @Published var playbackRate: Float = 1.0
-    @Published var isBuffering = false
+    @Published var volume: Double = PlayerEngine.storedVolume()
+    @Published var isMuted = false
 
     @Published var audioTracks: [(index: Int, name: String)] = []
     @Published var subtitleTracks: [(index: Int, name: String)] = []
@@ -25,28 +28,68 @@ final class PlayerEngine: NSObject, ObservableObject {
     private(set) var mediaPlayer = VLCMediaPlayer()
     private var timeObserver: Timer?
     private var bufferWatchdog: Timer?
-    private var isSeeking = false
-    private var pendingStart: Double = 0
+
     private var hasStartedPlaying = false
+    /// 新媒体正在打开：期间忽略上一路媒体迟到的 stopped/paused/ended 事件
+    private var isStarting = false
+    private var pendingStart: Double = 0
+    private var pendingSeek: PendingSeek?
+    private var lastSaveDate = Date()
+
+    private var currentAspectMode = "auto"
+    private var viewSize: CGSize = .zero
+    private var appliedFillKey = ""
+
+    private var snapshotCompletion: ((UIImage?) -> Void)?
+    private var snapshotPath: String?
+    private var snapshotTimeout: DispatchWorkItem?
 
     /// 播放结束回调（由 PlayerPresentation 注入，用于自动连播）
     var onEnded: (() -> Void)?
     /// 进度保存回调（由 PlayerPresentation 注入）
     var onProgress: ((Double, Double) -> Void)?
-    /// seek 发起回调：UI 立即跟手，防止 VLC 0.5s tick 把进度条刷回旧位置
+    /// seek 发起回调：UI 立即跟手，锁屏进度同步
     var onSeek: ((Double) -> Void)?
+
+    /// 一次 seek 的目标与结算状态。VLC 的 seek 是异步的，`mediaPlayer.time`
+    /// 在真正完成前会继续回读旧位置；在「到达目标附近」或超时之前，
+    /// 一律以 target 作为显示时间，进度条就不会闪回/来回跳。
+    private struct PendingSeek {
+        var target: Double
+        var from: Double
+        var issuedAt: Date
+        var retries: Int
+    }
+
+    private static let settleTolerance: Double = 0.5
+    private static let settleTimeout: TimeInterval = 2.5
 
     override init() {
         super.init()
         setup()
     }
 
+    deinit {
+        timeObserver?.invalidate()
+        bufferWatchdog?.invalidate()
+        snapshotTimeout?.cancel()
+        mediaPlayer.delegate = nil
+    }
+
+    private static func storedVolume() -> Double {
+        let key = "zflo.playerVolume"
+        guard UserDefaults.standard.object(forKey: key) != nil else { return 0.7 }
+        return min(1, max(0, UserDefaults.standard.double(forKey: key)))
+    }
+
     private func setup() {
         mediaPlayer.delegate = self
-        timeObserver = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.tick()
+        // 放进 .common 模式：拖动/滚动时默认 RunLoop 模式下的定时器会被暂停
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.tick()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        timeObserver = timer
     }
 
     // MARK: - 播放
@@ -57,17 +100,20 @@ final class PlayerEngine: NSObject, ObservableObject {
               resume: Double = 0,
               referer: String? = nil,
               userAgent: String? = nil) {
+        isStarting = true
         mediaPlayer.stop()
         invalidateWatchdog()
+        cancelSnapshot()
 
         errorMessage = nil
         isPlaying = false
         isBuffering = true
+        isEnded = false
         currentTime = 0
         duration = 0
-        lastSaved = 0
-        isSeeking = false
         hasStartedPlaying = false
+        pendingSeek = nil
+        lastSaveDate = Date()
 
         let media = VLCMedia(url: url)
         // VLCKit 的媒体选项必须带前导冒号，否则会被当成 MRL 附加项而不是 libvlc 选项
@@ -91,12 +137,15 @@ final class PlayerEngine: NSObject, ObservableObject {
         mediaPlayer.play()
 
         // 打开/缓冲超时保护：VLCKit 对 403/网络不可达有时不会进入 error 状态
-        bufferWatchdog = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+        let watchdog = Timer(timeInterval: 20, repeats: false) { [weak self] _ in
             guard let self, self.isBuffering, !self.hasStartedPlaying else { return }
             self.errorMessage = "打开超时（20 秒）：地址不可达、防盗链或格式不支持"
             self.isBuffering = false
+            self.isStarting = false
             self.mediaPlayer.stop()
         }
+        RunLoop.main.add(watchdog, forMode: .common)
+        bufferWatchdog = watchdog
     }
 
     func play(urlString: String,
@@ -124,64 +173,190 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     func togglePlayPause() {
-        mediaPlayer.isPlaying ? mediaPlayer.pause() : mediaPlayer.play()
+        if isEnded || mediaPlayer.state == .ended {
+            replay()
+            return
+        }
+        if mediaPlayer.isPlaying {
+            mediaPlayer.pause()
+        } else {
+            mediaPlayer.play()
+        }
     }
 
     func pause() { mediaPlayer.pause() }
-    func resume() { mediaPlayer.play() }
+
+    func resume() {
+        if isEnded || mediaPlayer.state == .ended {
+            replay()
+        } else {
+            mediaPlayer.play()
+        }
+    }
+
+    /// 播完后重播
+    func replay() {
+        pendingSeek = nil
+        isEnded = false
+        setCurrentTime(0)
+        mediaPlayer.time = makeVLCTime(0)
+        mediaPlayer.play()
+    }
 
     func seek(to seconds: Double) {
-        isSeeking = true
+        guard mediaPlayer.media != nil else { return }
         var target = max(0, seconds)
         if duration > 1 {
             target = min(target, max(0, duration - 0.5))
         }
-        // 用绝对时间 seek，不用 position：position 是浮点比例，HLS/直播源下
-        // duration 尚未就绪或变化时会被 VLC 量化回旧位置（快进后弹回+卡死的根因）
-        mediaPlayer.time = VLCTime(int: Int32(target * 1000))
-        currentTime = target
+        target = min(target, Double(Int32.max - 1000) / 1000.0)
+        guard target.isFinite else { return }
+
+        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
+        isEnded = false
+        setCurrentTime(target)
+        mediaPlayer.time = makeVLCTime(target)
         onSeek?(target)
-        // 给 VLC 0.6s 应用新位置；期间 tick 不覆盖 currentTime，UI 不闪回
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.isSeeking = false
-        }
+    }
+
+    /// 秒 → VLCTime（毫秒），夹紧到 Int32 范围避免浮点舍入导致 Int32 转换 trap
+    private func makeVLCTime(_ seconds: Double) -> VLCTime {
+        let ms = min(Double(Int32.max - 1), max(0, seconds * 1000))
+        return VLCTime(int: Int32(ms))
     }
 
     func seekRelative(_ delta: Double) {
-        // currentTime 每 0.5s 才刷新一次；优先用 VLC 当前时间，避免连续快进叠加偏差
-        let vlcTime = Double(mediaPlayer.time.intValue) / 1000.0
-        let base = vlcTime > 0 ? vlcTime : currentTime
+        // 上一次 seek 还没结算时，基于它的目标值继续叠加；不能读 mediaPlayer.time
+        // 的旧缓存值，否则连续快进会跳回原位（用户反馈的「无法正常快进」）
+        let base = pendingSeek?.target ?? currentTime
         seek(to: base + delta)
     }
 
     func setRate(_ rate: Float) {
-        playbackRate = rate
-        mediaPlayer.rate = rate
+        let clamped = min(4, max(0.25, rate))
+        playbackRate = clamped
+        mediaPlayer.rate = clamped
     }
 
+    // MARK: - 音量
+
+    func setVolume(_ value: Double) {
+        let v = min(1, max(0, value))
+        volume = v
+        if v > 0.001 { isMuted = false }
+        applyVolume()
+        UserDefaults.standard.set(v, forKey: "zflo.playerVolume")
+    }
+
+    func setMuted(_ muted: Bool) {
+        isMuted = muted
+        applyVolume()
+    }
+
+    func toggleMute() {
+        setMuted(!isMuted)
+    }
+
+    private func applyVolume() {
+        mediaPlayer.audio?.volume = isMuted ? 0 : Int32(volume * 100)
+    }
+
+    // MARK: - 画面比例
+
     /// 画面比例：auto=原始比例自适应；16:9/4:3 强制宽高比；fill=裁剪填满。
-    /// MobileVLCKit 的 videoAspectRatio / videoCropGeometry 是 C 字符串（strdup 后由 VLC 释放）。
-    /// 不碰 scaleFactor：它是 macOS VLCKit 的 API，MobileVLCKit 没有，会导致编译失败。
+    /// libvlc 的 setter 会复制字符串，用 withCString 传入后立即释放，避免 strdup 泄漏。
     func setAspectMode(_ mode: String) {
-        switch mode {
-        case "16:9":
-            mediaPlayer.videoAspectRatio = strdup("16:9")
-            mediaPlayer.videoCropGeometry = nil
-        case "4:3":
-            mediaPlayer.videoAspectRatio = strdup("4:3")
-            mediaPlayer.videoCropGeometry = nil
-        case "fill":
-            // fill 用 crop geometry 把画面裁成 drawable 的宽高比（等效 CSS cover）
-            mediaPlayer.videoAspectRatio = nil
-            let screen = UIScreen.main.bounds
-            let w = Int(max(screen.width, screen.height))
-            let h = Int(min(screen.width, screen.height))
-            mediaPlayer.videoCropGeometry = strdup("\(w)x\(h)+0+0")
-        default:
-            mediaPlayer.videoAspectRatio = nil
-            mediaPlayer.videoCropGeometry = nil
+        currentAspectMode = mode
+        appliedFillKey = ""
+        applyAspectMode()
+    }
+
+    /// 由视频承载视图在 layout 后上报真实可用尺寸（横竖屏切换时自动重算 fill 裁剪）
+    func updateViewSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = abs(size.width - viewSize.width) > 1 || abs(size.height - viewSize.height) > 1
+        viewSize = size
+        if changed, currentAspectMode == "fill" {
+            appliedFillKey = ""
+            applyAspectMode()
         }
     }
+
+    private func applyAspectMode() {
+        switch currentAspectMode {
+        case "16:9":
+            setAspectRatio("16:9")
+            setCropGeometry(nil)
+        case "4:3":
+            setAspectRatio("4:3")
+            setCropGeometry(nil)
+        case "fill":
+            setAspectRatio(nil)
+            let video = mediaPlayer.videoSize
+            guard video.width > 0, video.height > 0 else {
+                // 视频尺寸还没出来（opening/buffering），tick 里会重试
+                return
+            }
+            if let geometry = fillCropGeometry(videoSize: video) {
+                let key = "\(geometry)|\(Int(viewSize.width))x\(Int(viewSize.height))"
+                if key != appliedFillKey {
+                    appliedFillKey = key
+                    setCropGeometry(geometry)
+                }
+            } else {
+                appliedFillKey = "none"
+                setCropGeometry(nil)
+            }
+        default:
+            setAspectRatio(nil)
+            setCropGeometry(nil)
+        }
+    }
+
+    /// 按视频像素尺寸与承载视图宽高比计算 cover 裁剪区域（WxH+X+Y）。
+    /// 之前直接用屏幕点尺寸当裁剪几何是错的（会把 1080p 视频裁成极小区域）。
+    private func fillCropGeometry(videoSize video: CGSize) -> String? {
+        let view = viewSize.width > 0 && viewSize.height > 0 ? viewSize : UIScreen.main.bounds.size
+        guard view.width > 0, view.height > 0 else { return nil }
+        let videoAspect = video.width / video.height
+        let viewAspect = view.width / view.height
+        guard abs(videoAspect - viewAspect) > 0.01 else { return nil }
+
+        var cropW = video.width
+        var cropH = video.height
+        if videoAspect > viewAspect {
+            cropW = (video.height * viewAspect).rounded()
+        } else {
+            cropH = (video.width / viewAspect).rounded()
+        }
+        cropW = max(2, min(video.width, cropW))
+        cropH = max(2, min(video.height, cropH))
+        let x = ((video.width - cropW) / 2).rounded()
+        let y = ((video.height - cropH) / 2).rounded()
+        return "\(Int(cropW))x\(Int(cropH))+\(Int(x))+\(Int(y))"
+    }
+
+    private func setAspectRatio(_ value: String?) {
+        guard let value else {
+            mediaPlayer.videoAspectRatio = nil
+            return
+        }
+        value.withCString { ptr in
+            mediaPlayer.videoAspectRatio = UnsafeMutablePointer(mutating: ptr)
+        }
+    }
+
+    private func setCropGeometry(_ value: String?) {
+        guard let value else {
+            mediaPlayer.videoCropGeometry = nil
+            return
+        }
+        value.withCString { ptr in
+            mediaPlayer.videoCropGeometry = UnsafeMutablePointer(mutating: ptr)
+        }
+    }
+
+    // MARK: - 轨道
 
     func setAudioTrack(index: Int) {
         mediaPlayer.currentAudioTrackIndex = Int32(index)
@@ -193,28 +368,78 @@ final class PlayerEngine: NSObject, ObservableObject {
         currentSubtitleIndex = index
     }
 
-    func snapshot() -> UIImage? {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("zflo-snap-\(UUID().uuidString).jpg")
-        mediaPlayer.saveVideoSnapshot(at: tmp.path, withWidth: 0, andHeight: 0)
-        let img = UIImage(contentsOfFile: tmp.path)
-        try? FileManager.default.removeItem(at: tmp)
-        return img
+    // MARK: - 截图（VLC 是异步写文件，必须等 snapshot 完成回调）
+
+    func captureSnapshot(completion: @escaping (UIImage?) -> Void) {
+        // saveVideoSnapshot 在无视频输出时会抛 ObjC 异常，Swift 无法捕获，必须先判断
+        guard mediaPlayer.media != nil, mediaPlayer.hasVideoOut else {
+            completion(nil)
+            return
+        }
+        cancelSnapshot()
+        snapshotCompletion = completion
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zflo-snap-\(UUID().uuidString).jpg").path
+        snapshotPath = path
+        try? FileManager.default.removeItem(atPath: path)
+        mediaPlayer.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.snapshotPath == path else { return }
+            self.finishSnapshot(nil)
+        }
+        snapshotTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
+
+    private func finishSnapshot(_ image: UIImage?) {
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
+        let completion = snapshotCompletion
+        snapshotCompletion = nil
+        if let path = snapshotPath {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        snapshotPath = nil
+        completion?(image)
+    }
+
+    private func cancelSnapshot() {
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
+        if let completion = snapshotCompletion {
+            completion(nil)
+        }
+        snapshotCompletion = nil
+        if let path = snapshotPath {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        snapshotPath = nil
+    }
+
+    // MARK: - 停止 / 释放
 
     func stop() {
         saveProgress()
         invalidateWatchdog()
+        cancelSnapshot()
+        pendingSeek = nil
+        isStarting = false
         mediaPlayer.stop()
         isPlaying = false
         isBuffering = false
+        isEnded = false
     }
 
     func detach() {
         timeObserver?.invalidate()
         timeObserver = nil
         invalidateWatchdog()
+        cancelSnapshot()
+        mediaPlayer.delegate = nil
         mediaPlayer.stop()
+        isPlaying = false
+        isBuffering = false
     }
 
     private func invalidateWatchdog() {
@@ -222,23 +447,17 @@ final class PlayerEngine: NSObject, ObservableObject {
         bufferWatchdog = nil
     }
 
-    // MARK: - 定时刷新
+    // MARK: - 时间刷新与进度保存
 
-    private var lastSaved = 0.0
     private func tick() {
         guard mediaPlayer.media != nil else { return }
-        // seek 窗口期内不读 VLC 时间：旧位置还没切过去，读回来会让进度条闪回
-        if !isSeeking {
-            currentTime = Double(mediaPlayer.time.intValue) / 1000.0
-        }
-        let length = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
-        if length > 0 { duration = length }
+        refreshTime()
 
         if mediaPlayer.isPlaying {
-            isPlaying = true
-            isBuffering = false
+            if !isPlaying { isPlaying = true }
+            if isBuffering { isBuffering = false }
             hasStartedPlaying = true
-            // 断点续播：等媒体长度可用后按时间 seek 一次
+            isStarting = false
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
@@ -246,10 +465,77 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
         }
 
-        // 每 5 秒保存一次
-        if !isSeeking, currentTime - lastSaved > 5 {
-            lastSaved = currentTime
-            saveProgress()
+        // fill 模式在视频尺寸就绪后补一次裁剪计算
+        if currentAspectMode == "fill", appliedFillKey.isEmpty {
+            let video = mediaPlayer.videoSize
+            if video.width > 0, video.height > 0 {
+                applyAspectMode()
+            }
+        }
+
+        // 每 5 秒保存一次（按墙钟，seek 回退后不会长时间不保存）
+        if pendingSeek == nil, isPlaying, currentTime > 5,
+           Date().timeIntervalSince(lastSaveDate) >= 5 {
+            lastSaveDate = Date()
+            onProgress?(currentTime, duration)
+        }
+    }
+
+    /// 用 VLC 缓存时间刷新 currentTime；seek 未结算期间保持目标值。
+    private func refreshTime() {
+        guard mediaPlayer.media != nil else { return }
+        let raw = Double(mediaPlayer.time.intValue) / 1000.0
+        let vlcTime = raw.isFinite && raw > 0 ? raw : 0
+
+        if let pending = pendingSeek {
+            // 方向感知的结算条件：前进只接受「到达目标附近」，后退只接受「回到目标附近」。
+            // 不能只用 |vlc - target| <= tol：后退时旧位置（比目标大）也可能误判，
+            // 导致进度条先跳到旧位置再跳回来。
+            let settled: Bool
+            if pending.target >= pending.from {
+                settled = vlcTime >= pending.target - Self.settleTolerance
+            } else {
+                settled = vlcTime <= pending.target + Self.settleTolerance
+            }
+            if settled {
+                // VLC 已到达目标附近：结算
+                pendingSeek = nil
+                setCurrentTime(vlcTime)
+            } else if !mediaPlayer.isPlaying && !isEnded {
+                // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
+                setCurrentTime(pending.target)
+            } else if Date().timeIntervalSince(pending.issuedAt) > Self.settleTimeout {
+                if pending.retries < 1 {
+                    // VLC 偶尔会吞掉一次 seek（尤其网络流缓冲期），补发一次
+                    var retry = pending
+                    retry.retries += 1
+                    retry.issuedAt = Date()
+                    pendingSeek = retry
+                    mediaPlayer.time = makeVLCTime(retry.target)
+                    setCurrentTime(retry.target)
+                } else {
+                    // 多次仍不到位（直播/不可 seek 流）：接受 VLC 实际位置
+                    pendingSeek = nil
+                    setCurrentTime(vlcTime)
+                }
+            } else {
+                // 仍在结算窗口内：显示目标值，屏蔽旧位置回读
+                setCurrentTime(pending.target)
+            }
+        } else {
+            setCurrentTime(vlcTime)
+        }
+
+        let length = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
+        if length.isFinite, length > 0, abs(length - duration) > 0.2 {
+            duration = length
+        }
+    }
+
+    private func setCurrentTime(_ value: Double) {
+        let clamped = max(0, value)
+        if abs(clamped - currentTime) >= 0.01 {
+            currentTime = clamped
         }
     }
 
@@ -272,7 +558,22 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 }
 
+// MARK: - VLC 事件
+
 extension PlayerEngine: VLCMediaPlayerDelegate {
+    @objc func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        // VLCKit 时间事件约 4Hz；比 0.5s 定时器更跟手，seek 结算也更快
+        refreshTime()
+    }
+
+    /// 快照异步写完后 VLCKit 会回调（selector 未在公开头文件里声明，@objc 保证可被运行时发现）
+    @objc func mediaPlayerSnapshot(_ aNotification: Notification) {
+        guard snapshotCompletion != nil else { return }
+        let image = mediaPlayer.lastSnapshot
+            ?? snapshotPath.flatMap { UIImage(contentsOfFile: $0) }
+        finishSnapshot(image)
+    }
+
     func mediaPlayerStateChanged(_ aNotification: Notification) {
         let state = mediaPlayer.state
         switch state {
@@ -281,31 +582,49 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
         case .playing:
             isBuffering = false
             isPlaying = true
+            isEnded = false
             hasStartedPlaying = true
+            isStarting = false
             invalidateWatchdog()
             refreshTracks()
+            applyRate()
+            applyVolume()
+            applyAspectMode()
+            refreshTime()
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
                 seek(to: target)
             }
         case .paused:
-            isPlaying = false
+            if !isStarting { isPlaying = false }
         case .stopped:
+            if isStarting { return }
             isPlaying = false
             isBuffering = false
+            pendingSeek = nil
         case .ended:
+            if isStarting { return }
             isPlaying = false
             isBuffering = false
+            isEnded = true
+            pendingSeek = nil
             saveProgress()
             onEnded?()
         case .error:
             errorMessage = "播放失败（格式不支持、防盗链或网络不可达）"
             isBuffering = false
             isPlaying = false
+            isEnded = false
+            isStarting = false
+            pendingSeek = nil
             invalidateWatchdog()
         default:
             break
         }
+    }
+
+    private func applyRate() {
+        mediaPlayer.rate = playbackRate
     }
 }

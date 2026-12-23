@@ -3,27 +3,26 @@ import UIKit
 import UniformTypeIdentifiers
 import Combine
 
-/// 媒体库主页：照抄手机网页版 HomeView.jsx
-/// 子 Tab：最近 / 全部 / 文件夹 / 片源；顶部右侧排序；最近页带「继续观看」横滑区。
+/// 媒体库主页（本地视频）：最近 / 全部 / 文件夹
+/// 片源已独立成底部「片源」Tab，这里不再重复展示片源页。
+/// 搜索入口统一放到 RootView 右下角独立按钮，不在本页工具栏重复。
 struct LibraryView: View {
     @EnvironmentObject var appState: AppState
     @State private var videos: [VideoFile] = []
+    @State private var recentVideos: [VideoFile] = []
     @State private var folderRoots: [LibraryFolder] = []
     @State private var loading = true
     @State private var segment: LibrarySegment = .recent
     @State private var sort: LibrarySort = .name
     @State private var showingImport = false
     @State private var showingFolderImport = false
-    @State private var showingSearch = false
     @State private var errorText: String?
-    @State private var allLoadingMore = false
-    @State private var allHasMore = false
+    @State private var sourceReloadWork: DispatchWorkItem?
 
     enum LibrarySegment: String, CaseIterable {
         case recent = "最近"
         case all = "全部"
         case folders = "文件夹"
-        case sources = "片源"
     }
 
     enum LibrarySort: String, CaseIterable {
@@ -54,9 +53,6 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
-                        Button { showingSearch = true } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
                         if segment == .all {
                             Menu {
                                 Picker("排序", selection: $sort) {
@@ -95,9 +91,6 @@ struct LibraryView: View {
                       allowsMultipleSelection: true) { result in
             handleFolderImport(result)
         }
-        .sheet(isPresented: $showingSearch) {
-            SearchView(videos: videos)
-        }
         .alert("导入失败", isPresented: Binding(
             get: { errorText != nil },
             set: { if !$0 { errorText = nil } }
@@ -107,14 +100,24 @@ struct LibraryView: View {
             Text(errorText ?? "")
         }
         .onAppear(perform: reload)
+        .onChange(of: appState.currentTab) { _, tab in
+            if tab == .library { refreshVideosOnly() }
+        }
+        .onChange(of: appState.isPlayerPresented) { _, presented in
+            if !presented { refreshVideosOnly() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .zfloPlaybackDidClose)) { _ in
+            DispatchQueue.main.async { refreshVideosOnly() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
-            // 后台源刷新只重读视频表，不重复全库扫描
-            DispatchQueue.main.async {
-                videos = Database.shared.allVideos()
-                allHasMore = Database.shared.allSources()
-                    .filter { $0.enabled && !$0.isSubscription }
-                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
+            // 后台源刷新只重读视频表，不重复全库扫描（最近播放里的源视频名称/封面需要更新）
+            // 批量刷新会连续发通知，防抖成一次
+            sourceReloadWork?.cancel()
+            let work = DispatchWorkItem {
+                DispatchQueue.main.async { refreshVideosOnly() }
             }
+            sourceReloadWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
 
@@ -123,7 +126,7 @@ struct LibraryView: View {
         if loading {
             ScrollView { SkeletonGrid() }
         } else {
-            // 四个子页全部常驻，用 opacity 切换：切换 tab 不销毁 ScrollView，
+            // 三个子页全部常驻，用 opacity 切换：切换 tab 不销毁 ScrollView，
             // 滚动位置/已加载内容都保留（切走再切回来还是原来的画面）
             ZStack {
                 recentPage.opacity(segment == .recent ? 1 : 0)
@@ -132,8 +135,6 @@ struct LibraryView: View {
                     .allowsHitTesting(segment == .all)
                 folderList.opacity(segment == .folders ? 1 : 0)
                     .allowsHitTesting(segment == .folders)
-                sourcePage.opacity(segment == .sources ? 1 : 0)
-                    .allowsHitTesting(segment == .sources)
             }
         }
     }
@@ -172,172 +173,28 @@ struct LibraryView: View {
                         }
                     }
 
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
-                                       count: GridSpec.columns(for: geo.size.width)),
-                        spacing: GridSpec.gap
-                    ) {
-                        ForEach(recentVideos, id: \.id) { video in
-                            Button { play(video) } label: {
-                                VideoCard(video: video)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(GridSpec.padding)
+                    VideoGridContent(videos: recentVideos,
+                                     width: geo.size.width,
+                                     onPlay: play)
                 }
                 .refreshable { await refreshLibrary() }
             }
         }
     }
 
-    // MARK: - 全部（本地 + 片源混排网格，源视频不排序连续追加 + 触底自动加载）
+    // MARK: - 全部（本地视频网格）
 
     @ViewBuilder
     private var allPage: some View {
-        if displayVideos.isEmpty {
-            if allLoadingMore {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在加载…").font(.system(size: 13)).foregroundColor(.textTertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                EmptyStateView(icon: "film.stack",
-                               title: "媒体库是空的",
-                               subtitle: "从 Files 导入视频，或添加文件夹",
-                               actionTitle: "导入视频") { showingImport = true }
-            }
+        if localVideos.isEmpty {
+            EmptyStateView(icon: "film.stack",
+                           title: "媒体库是空的",
+                           subtitle: "从 Files 导入视频，或添加文件夹",
+                           actionTitle: "导入视频") { showingImport = true }
         } else {
-            GeometryReader { geo in
-                ScrollView {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
-                                       count: GridSpec.columns(for: geo.size.width)),
-                        spacing: GridSpec.gap
-                    ) {
-                        ForEach(Array(displayVideos.enumerated()), id: \.element.id) { index, video in
-                            Button { play(video) } label: {
-                                VideoCard(video: video)
-                            }
-                            .buttonStyle(.plain)
-                            // 无感下滑：接近底部 12 张卡时自动补下一页
-                            .onAppear {
-                                if index >= displayVideos.count - 12 {
-                                    loadMoreSources()
-                                }
-                            }
-                        }
-                    }
-                    .padding(GridSpec.padding)
-
-                    // 底部加载状态：正在加载转圈 / 上滑加载更多 / 已经到底了
-                    HStack {
-                        Spacer()
-                        if allLoadingMore {
-                            ProgressView().padding(.trailing, 6)
-                            Text("正在加载…")
-                        } else if allHasMore {
-                            Text("上滑加载更多")
-                        } else {
-                            Text("已经到底了")
-                        }
-                        Spacer()
-                    }
-                    .font(.system(size: 12))
-                    .foregroundColor(.textTertiary)
-                    .padding(.vertical, 16)
-                }
-                .refreshable { await refreshLibrary() }
-            }
-        }
-    }
-
-    private func loadMoreSources() {
-        guard allHasMore, !allLoadingMore else { return }
-        allLoadingMore = true
-        Task {
-            let targets = Database.shared.allSources()
-                .filter { $0.enabled && !$0.isSubscription }
-                .filter { SourceService.shared.hasMore(sourceId: $0.id) }
-            var fetched = 0
-            for source in targets {
-                let count = await SourceService.shared.loadMore(sourceId: source.id)
-                fetched += count
-                if count > 0 { break }
-            }
-            await MainActor.run {
-                allLoadingMore = false
-                allHasMore = Database.shared.allSources()
-                    .filter { $0.enabled && !$0.isSubscription }
-                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
-                if fetched > 0 {
-                    // 只追加新抓到的条目：不重读全表、不重排，滚动位置不动
-                    videos = Database.shared.allVideos()
-                }
-            }
-        }
-    }
-
-    // MARK: - 片源（并入媒体库的源视频，触底自动加载与全部页一致）
-
-    @ViewBuilder
-    private var sourcePage: some View {
-        if sourceVideos.isEmpty {
-            if allLoadingMore {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在加载…").font(.system(size: 13)).foregroundColor(.textTertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                EmptyStateView(icon: "antenna.radiowaves.left.and.right",
-                               title: "还没有片源视频",
-                               subtitle: "去「片源」页添加订阅源或采集接口，刷新后源视频会出现在这里",
-                               actionTitle: "去添加") {
-                    appState.currentTab = .sources
-                }
-            }
-        } else {
-            GeometryReader { geo in
-                ScrollView {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: GridSpec.gap),
-                                       count: GridSpec.columns(for: geo.size.width)),
-                        spacing: GridSpec.gap
-                    ) {
-                        ForEach(Array(sourceVideos.enumerated()), id: \.element.id) { index, video in
-                            Button { play(video) } label: {
-                                VideoCard(video: video)
-                            }
-                            .buttonStyle(.plain)
-                            .onAppear {
-                                if index >= sourceVideos.count - 12 {
-                                    loadMoreSources()
-                                }
-                            }
-                        }
-                    }
-                    .padding(GridSpec.padding)
-
-                    HStack {
-                        Spacer()
-                        if allLoadingMore {
-                            ProgressView().padding(.trailing, 6)
-                            Text("正在加载…")
-                        } else if allHasMore {
-                            Text("上滑加载更多")
-                        } else {
-                            Text("已经到底了")
-                        }
-                        Spacer()
-                    }
-                    .font(.system(size: 12))
-                    .foregroundColor(.textTertiary)
-                    .padding(.vertical, 16)
-                }
-                .refreshable { await refreshLibrary() }
-            }
+            VideoGrid(videos: localVideos,
+                      onPlay: play,
+                      onRefresh: { await refreshLibrary() })
         }
     }
 
@@ -417,11 +274,6 @@ struct LibraryView: View {
 
     // MARK: - 数据
 
-    /// 全部 = 本地视频（按排序）+ 源视频（跨源去重后按加载顺序）
-    private var displayVideos: [VideoFile] {
-        localVideos + sourceVideos
-    }
-
     private var localVideos: [VideoFile] {
         let list = videos.filter { !$0.isSource }
         switch sort {
@@ -436,27 +288,45 @@ struct LibraryView: View {
         }
     }
 
-    private var sourceVideos: [VideoFile] {
-        // 源视频不排序：按全局追加序号（抓回先后）连续追加，新抓的在最底部。
-        // 跨源去重保留首次出现位置，后续追加只影响尾部。
-        let list = videos.filter(\.isSource).sorted { lhs, rhs in
-            let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
-            if b1 != b2 { return b1 < b2 }
-            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
+    /// 最近播放：读 positions 表并在已加载的视频表里回查（只读一次，缓存到 State）
+    private func loadRecentVideos(from source: [VideoFile]? = nil) -> [VideoFile] {
+        let all = source ?? videos
+        var localByPath: [String: VideoFile] = [:]
+        var sourceByURL: [String: VideoFile] = [:]
+        for v in all {
+            if v.isSource {
+                if let url = v.networkUrl, sourceByURL[url] == nil { sourceByURL[url] = v }
+            } else if localByPath[v.path] == nil {
+                localByPath[v.path] = v
+            }
         }
-        return SourceDedupe.dedupe(list)
-    }
-
-    private var recentVideos: [VideoFile] {
         let positions = Database.shared.allPositions().filter { $0.position > 10 }
         return positions
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(50)
-            .compactMap { pos in
+            .compactMap { pos -> VideoFile? in
                 if pos.isSource, let url = pos.networkUrl {
-                    return Database.shared.video(networkUrl: url)
+                    if let found = sourceByURL[url] { return found }
+                    // 在线搜索结果不落库：从 positions 还原可播放条目，最近/继续观看仍能显示
+                    return VideoFile(
+                        id: pos.videoKey,
+                        name: pos.name,
+                        path: pos.videoKey,
+                        size: 0,
+                        extension: "",
+                        folderPath: "在线播放",
+                        thumbnail: pos.thumbnail,
+                        sourceId: "online",
+                        sourceName: "在线搜索",
+                        sourceType: "vod",
+                        networkUrl: url,
+                        referer: pos.referer,
+                        createdAt: pos.updatedAt,
+                        lastPosition: pos.position,
+                        duration: pos.duration
+                    )
                 }
-                return Database.shared.video(path: pos.networkUrl ?? pos.videoKey)
+                return localByPath[pos.networkUrl ?? pos.videoKey]
             }
     }
 
@@ -480,13 +350,17 @@ struct LibraryView: View {
             let folders = FileSystem.loadFolders()
             DispatchQueue.main.async {
                 self.videos = all
+                self.recentVideos = self.loadRecentVideos(from: all)
                 self.folderRoots = folders
                 self.loading = false
-                self.allHasMore = Database.shared.allSources()
-                    .filter { $0.enabled && !$0.isSubscription }
-                    .contains { SourceService.shared.hasMore(sourceId: $0.id) }
             }
         }
+    }
+
+    private func refreshVideosOnly() {
+        let all = Database.shared.allVideos()
+        videos = all
+        recentVideos = loadRecentVideos(from: all)
     }
 
     private func refreshLibrary() async {
@@ -496,9 +370,7 @@ struct LibraryView: View {
                 let all = Database.shared.allVideos()
                 DispatchQueue.main.async {
                     self.videos = all
-                    self.allHasMore = Database.shared.allSources()
-                        .filter { $0.enabled && !$0.isSubscription }
-                        .contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                    self.recentVideos = self.loadRecentVideos(from: all)
                     continuation.resume()
                 }
             }
@@ -506,8 +378,7 @@ struct LibraryView: View {
     }
 
     private func play(_ video: VideoFile) {
-        let queue = VideoLibraryService.shared.queueFor(video: video, in: videos)
-        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
+        appState.play(video: video, in: videos)
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
@@ -596,26 +467,12 @@ struct LibraryView: View {
 struct ContinueCard: View {
     let video: VideoFile
     let onPlay: () -> Void
-    @State private var thumb: UIImage?
 
     var body: some View {
         Button(action: onPlay) {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .bottom) {
-                    Color.surfaceElevated
-                    GeometryReader { geo in
-                        if let thumb {
-                            Image(uiImage: thumb)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .clipped()
-                        } else {
-                            Image(systemName: "film")
-                                .foregroundColor(.textTertiary.opacity(0.5))
-                                .frame(width: geo.size.width, height: geo.size.height)
-                        }
-                    }
+                    VideoThumbnail(video: video)
                     if let pct = progressPct {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
@@ -646,23 +503,6 @@ struct ContinueCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
-        .task(id: video.id) {
-            if video.isSource {
-                guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return }
-                thumb = await RemoteImageService.shared.image(for: raw, referer: video.referer)
-            } else if let cached = ThumbnailService.shared.thumbURL(for: video) {
-                thumb = UIImage(contentsOfFile: cached.path)
-            } else {
-                await withCheckedContinuation { continuation in
-                    _ = ThumbnailService.shared.thumbnail(for: video) { url in
-                        DispatchQueue.main.async {
-                            if let url { thumb = UIImage(contentsOfFile: url.path) }
-                            continuation.resume()
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private var progressPct: Double? {
@@ -760,6 +600,9 @@ struct FolderDetailView: View {
             }
         }
         .onAppear(perform: load)
+        .onChange(of: appState.isPlayerPresented) { _, presented in
+            if !presented { load() }
+        }
     }
 
     private func load() {
@@ -773,6 +616,6 @@ struct FolderDetailView: View {
     private func play(_ video: VideoFile) {
         // 自动连播只在同目录内，不要跨子文件夹串到别的剧集
         let queue = VideoLibraryService.shared.queueFor(video: video, in: allVideos)
-        appState.player = PlayerPresentation(video: video, queue: queue.isEmpty ? [video] : queue)
+        appState.play(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 }
