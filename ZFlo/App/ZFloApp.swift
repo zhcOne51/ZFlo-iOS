@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        // 播放器窗口可见时允许横屏；其余时间（含 mini 条）锁定竖屏，避免底栏挤压变形
+        // 播放器模态展示期间允许横竖屏旋转；收起为 mini 后恢复竖屏锁定
         if PlayerWindowController.shared.isVisible {
             return .allButUpsideDown
         }

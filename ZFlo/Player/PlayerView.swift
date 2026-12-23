@@ -103,16 +103,9 @@ struct PlayerView: View {
                 errorView(err)
             }
 
-            // 控制层：绝不能在外层 VStack 上放 .allowsHitTesting(false)，
-            // 否则所有子按钮都会失效；中间用 Spacer 让触摸自然穿透到下方手势层
+            // 控制层：横屏时左右让出刘海安全区，上下紧贴屏幕视觉边缘
             if controlsVisible {
-                VStack(spacing: 0) {
-                    topBar
-                    Spacer(minLength: 0)
-                    bottomBar
-                }
-                .transition(.opacity)
-                .zIndex(2)
+                controlsOverlay
             }
 
             if speedMenuOpen {
@@ -188,9 +181,26 @@ struct PlayerView: View {
         }
     }
 
+    private var controlsOverlay: some View {
+        GeometryReader { geo in
+            let sideInset = geo.safeAreaInsets.leading
+            let rightInset = geo.safeAreaInsets.trailing
+            VStack(spacing: 0) {
+                topBar
+                Spacer(minLength: 0)
+                bottomBar
+            }
+            .padding(.leading, sideInset > 0 ? sideInset : 0)
+            .padding(.trailing, rightInset > 0 ? rightInset : 0)
+        }
+        .transition(.opacity)
+        .zIndex(2)
+    }
+
     // MARK: - 顶栏
 
     private var topBar: some View {
+        // 状态栏在播放器里已隐藏：顶栏紧跟屏幕顶部安全区（横屏顶部安全区为 0，不再被状态栏高度往下推）
         HStack(spacing: 10) {
             // ∨ 收起为 mini 播放条：后台继续播放，点底部 mini 条再展开
             Button {
@@ -248,14 +258,15 @@ struct PlayerView: View {
             .buttonBorderShape(.circle)
             .accessibilityLabel("停止并退出播放")
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 24)
+        .padding(.horizontal, 20)
+        .padding(.top, isFullscreenLocked ? 8 : 6)
+        .padding(.bottom, 12)
         .background(
             LinearGradient(colors: [Color.black.opacity(0.6), .clear],
                            startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea(edges: .top)
         )
+        // 忽略顶部安全区：全屏时顶部紧贴屏幕视觉顶部（横屏不再因为灵动岛/旧状态栏高度把按钮顶得很靠下）
+        .ignoresSafeArea(edges: .top)
     }
 
     // MARK: - 底栏
@@ -344,14 +355,14 @@ struct PlayerView: View {
                 .accessibilityLabel(isFullscreenLocked ? "退出全屏" : "全屏观看")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 24)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
         .background(
             LinearGradient(colors: [.clear, Color.black.opacity(0.82)],
                            startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea(edges: .bottom)
         )
+        .ignoresSafeArea(edges: .bottom)
     }
 
     private var playIcon: String {
