@@ -14,17 +14,22 @@ final class PlayerWindowController {
 
     private(set) var isVisible = false
     private var window: UIWindow?
+    private weak var mainWindow: UIWindow?
     private var hosting: PlayerHostingController?
     private(set) var currentSessionID: UUID?
 
     private init() {}
 
     func show(session: PlayerPresentation) {
-        dispatchPrecondition(condition: .onQueue(.main))
         guard !session.isClosed else { return }
         ensureWindow(session: session)
-        window?.isHidden = false
+        if let scene = window?.windowScene {
+            window?.frame = scene.coordinateSpace.bounds
+            hosting?.view.frame = window?.bounds ?? .zero
+        }
         isVisible = true
+        window?.makeKeyAndVisible()
+        UIApplication.shared.isIdleTimerDisabled = true
         NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
         session.engine.refreshDrawable()
         hosting?.setNeedsUpdateOfSupportedInterfaceOrientations()
@@ -34,6 +39,8 @@ final class PlayerWindowController {
         guard window != nil else { return }
         window?.isHidden = true
         isVisible = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        restoreMainKeyWindow()
         NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
         restorePortraitForMainApp()
     }
@@ -41,11 +48,27 @@ final class PlayerWindowController {
     func close() {
         window?.isHidden = true
         isVisible = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        restoreMainKeyWindow()
         currentSessionID = nil
         hosting = nil
         window = nil
         NotificationCenter.default.post(name: .zfloPlayerWindowVisibilityChanged, object: self)
         restorePortraitForMainApp()
+    }
+
+    private func restoreMainKeyWindow() {
+        if let mainWindow, !mainWindow.isHidden {
+            mainWindow.makeKey()
+            return
+        }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            if let w = scene.windows.first(where: { $0 !== window && !$0.isHidden }) {
+                mainWindow = w
+                w.makeKey()
+                return
+            }
+        }
     }
 
     func restorePortraitForMainApp() {
@@ -66,7 +89,9 @@ final class PlayerWindowController {
         if window == nil {
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
+            mainWindow = scene.windows.first(where: { !$0.isHidden }) ?? scene.windows.first
             let win = UIWindow(windowScene: scene)
+            win.frame = scene.coordinateSpace.bounds
             win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 1)
             win.backgroundColor = .black
             win.isHidden = true
@@ -109,8 +134,6 @@ private final class PlayerHostingController: UIHostingController<AnyView> {
     }
 
     override var shouldAutorotate: Bool { true }
-
-    override var prefersStatusBarHidden: Bool { false }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)

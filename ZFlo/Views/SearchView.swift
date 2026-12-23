@@ -62,7 +62,7 @@ struct SearchView: View {
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query,
-                        placement: .automatic,
+                        placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "搜索本地视频与所有片源…")
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
@@ -497,7 +497,8 @@ struct SearchView: View {
         if let onBack {
             onBack()
         } else {
-            appState.currentTab = .library
+            let prev = appState.previousTab
+            appState.currentTab = (prev != .search ? prev : .library)
         }
     }
 

@@ -4,7 +4,30 @@ import UIKit
 struct RootView: View {
     @EnvironmentObject var appState: AppState
 
+    private var showMiniPlayer: Bool {
+        guard let player = appState.player else { return false }
+        return player.isMiniVisible && !appState.isPlayerPresented && !player.isClosed
+    }
+
     var body: some View {
+        Group {
+            if #available(iOS 26.1, *) {
+                // isEnabled: 没有 mini 播放会话时彻底隐藏底部 accessory，避免出现空的控制栏
+                mainTabView
+                    .tabViewBottomAccessory(isEnabled: showMiniPlayer) {
+                        miniPlayerAccessory
+                    }
+            } else {
+                mainTabView
+                    .tabViewBottomAccessory {
+                        miniPlayerAccessory
+                    }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var mainTabView: some View {
         TabView(selection: $appState.currentTab) {
             Tab("媒体库", systemImage: "play.rectangle.on.rectangle", value: AppTab.library) {
                 LibraryView()
@@ -22,29 +45,29 @@ struct RootView: View {
                 StatsView()
             }
 
-            // 右下角独立搜索按钮：系统 role: .search 自动放在底栏右侧独立胶囊位，
-            // 与 .searchable 搜索框联动（重复点击右下角搜索圆钮系统也会自动聚焦输入框）
+            // 搜索：role: .search 且不传自定义 label，系统渲染为底栏右下角独立圆形搜索按钮；
+            // 点击后切到搜索 Tab 并自动激活 .searchable 输入框（全屏搜索页）
             Tab(value: AppTab.search, role: .search) {
                 SearchView()
-            } label: {
-                Label("搜索", systemImage: "magnifyingglass")
             }
         }
         .tint(Color.accent)
+        .tabViewSearchActivation(.searchTabSelection)
         .onChange(of: appState.currentTab) { oldTab, newTab in
             if newTab == .search, oldTab != .search {
                 appState.previousTab = oldTab
             }
         }
-        .tabViewBottomAccessory {
-            if let player = appState.player,
-               player.isMiniVisible,
-               !appState.isPlayerPresented,
-               !player.isClosed {
-                MiniPlayerBar(player: player, appState: appState)
-            }
+    }
+
+    @ViewBuilder
+    private var miniPlayerAccessory: some View {
+        if let player = appState.player,
+           player.isMiniVisible,
+           !appState.isPlayerPresented,
+           !player.isClosed {
+            MiniPlayerBar(player: player, appState: appState)
         }
-        .preferredColorScheme(.dark)
     }
 }
 

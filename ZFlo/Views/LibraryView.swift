@@ -146,7 +146,12 @@ struct LibraryView: View {
     @ViewBuilder
     private var recentPage: some View {
         if recentVideos.isEmpty {
-            EmptyStateView(icon: "clock", title: "还没有播放记录", subtitle: "播放过的视频会出现在这里")
+            EmptyStateView(icon: "clock",
+                           title: "还没有播放记录",
+                           subtitle: "播放过的视频会出现在这里",
+                           actionTitle: "去看全部视频") {
+                segment = .all
+            }
         } else {
             GeometryReader { geo in
                 ScrollView {
@@ -355,6 +360,11 @@ struct LibraryView: View {
                 self.recentVideos = self.loadRecentVideos(from: all)
                 self.folderRoots = folders
                 self.loading = false
+                // 有本地视频但没有播放记录时，默认展示「全部」，避免首屏一直停在空的「最近」
+                if self.segment == .recent, self.recentVideos.isEmpty,
+                   all.contains(where: { !$0.isSource }) {
+                    self.segment = .all
+                }
             }
         }
     }

@@ -68,6 +68,7 @@ final class AppState: ObservableObject {
     func play(video: VideoFile, queue: [VideoFile]) {
         // 同一个视频正在播放：直接展开，保留进度
         if let existing = player, !existing.isClosed, existing.currentVideo.id == video.id {
+            isPlayerPresented = true
             PlayerWindowController.shared.show(session: existing)
             return
         }
@@ -77,7 +78,7 @@ final class AppState: ObservableObject {
         let items = queue.isEmpty ? [video] : queue
         let session = PlayerPresentation(video: video, queue: items)
         player = session
-        // 先关闭可能盖在上面的工具 sheet（不关闭非 sheet 视图），再展示独立播放窗口
+        isPlayerPresented = true
         PlayerWindowController.shared.show(session: session)
     }
 
@@ -91,20 +92,22 @@ final class AppState: ObservableObject {
         guard let session = player, !session.isClosed else { return }
         session.handleMinimize()
         PlayerWindowController.shared.hide()
+        isPlayerPresented = false
     }
 
     /// 从 mini 条重新展开同一个播放器窗口（同一 drawable，不黑屏）
     func openPlayer() {
         guard let session = player, !session.isClosed else { return }
+        isPlayerPresented = true
         PlayerWindowController.shared.show(session: session)
     }
 
     func closePlayer() {
-        PlayerWindowController.shared.close()
         let current = player
-        isPlayerPresented = false
         current?.close()
+        isPlayerPresented = false
         player = nil
+        PlayerWindowController.shared.close()
     }
 
     func openSearch() {

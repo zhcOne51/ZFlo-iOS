@@ -96,19 +96,14 @@ struct PlayerView: View {
                 errorView(err)
             }
 
-            // 控制层：顶栏和底栏各自只占自己的区域并拦截点击；中间整块区域不拦截，
-            // 让触摸穿透给下方 UIKit 手势层（保证暂停/控制栏显示时也能横滑、双击、单击隐藏）
+            // 控制层：绝不能在外层 VStack 上放 .allowsHitTesting(false)，
+            // 否则所有子按钮都会失效；中间用 Spacer 让触摸自然穿透到下方手势层
             if controlsVisible {
                 VStack(spacing: 0) {
                     topBar
-                        .allowsHitTesting(true)
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .allowsHitTesting(false)
+                    Spacer(minLength: 0)
                     bottomBar
-                        .allowsHitTesting(true)
                 }
-                .allowsHitTesting(false)
                 .transition(.opacity)
             }
 
@@ -140,6 +135,15 @@ struct PlayerView: View {
         }
         .onChange(of: scrubbing) { _, dragging in
             if dragging { cancelAutoHide() } else { scheduleAutoHide() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .zfloPlayerWindowVisibilityChanged)) { _ in
+            if PlayerWindowController.shared.isVisible {
+                controlsVisible = true
+                scheduleAutoHide()
+            } else {
+                cancelAutoHide()
+                cancelHUD()
+            }
         }
         .sheet(isPresented: $showingTools) {
             PlayerToolsSheet(presentation: presentation)
