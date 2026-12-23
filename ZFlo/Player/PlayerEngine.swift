@@ -290,7 +290,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 确保拖到 6:35 就精确在 6:35 播放，不会先落到 6:05 的分片/关键帧上。
         pendingSeekWork?.cancel()
         pendingSeekWork = nil
+        pendingSeekWork?.cancel()
+        pendingSeekWork = nil
         pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
+        seekSettleProtectUntil = nil
         isEnded = false
         setCurrentTime(target)
         mediaPlayer.time = makeVLCTime(target)
@@ -308,6 +311,7 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private var showLoadingWork: DispatchWorkItem?
     private var pendingSeekWork: DispatchWorkItem?
+    private var seekSettleProtectUntil: Date?
 
     private func setBuffering(_ buffering: Bool, delayShow: Bool) {
         showLoadingWork?.cancel()
@@ -632,9 +636,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         let vlcTime = raw.isFinite && raw > 0 ? raw : 0
 
         if let pending = pendingSeek {
-            // 方向感知的结算条件：前进只接受「到达目标附近」，后退只接受「回到目标附近」。
-            // 不能只用 |vlc - target| <= tol：后退时旧位置（比目标大）也可能误判，
-            // 导致进度条先跳到旧位置再跳回来。
+            // 方向感知的结算条件：只有 VLC 真正到达目标 ±0.6s 内才结算
             let settled: Bool
             if pending.target >= pending.from {
                 settled = vlcTime >= pending.target - Self.settleTolerance
@@ -642,22 +644,35 @@ final class PlayerEngine: NSObject, ObservableObject {
                 settled = vlcTime <= pending.target + Self.settleTolerance
             }
             if settled {
-                // VLC 已到达目标附近：结算
+                // 进入 1.8s 结算保护期：期间若 VLC 缓存时间回跳到远离目标处（libvlc seek 后 PTS 回读抖动），继续屏蔽
                 pendingSeek = nil
+                seekSettleProtectUntil = Date().addingTimeInterval(1.8)
                 setCurrentTime(vlcTime)
             } else if userPaused || mediaPlayer.state == .paused {
-                // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
                 setCurrentTime(pending.target)
             } else if Date().timeIntervalSince(pending.issuedAt) > 8.0 {
-                // 8 秒内一律以目标位置为准（UI 不回跳到 6:05），超时才接受实际位置；绝不自动补发重 seek
                 pendingSeek = nil
-                setCurrentTime(vlcTime)
+                seekSettleProtectUntil = Date().addingTimeInterval(1.5)
+                setCurrentTime(max(vlcTime, pending.target >= pending.from ? currentTime : 0))
             } else {
-                // 仍在结算窗口内：显示目标值，屏蔽旧位置回读
+                // 未结算：严格锁定在目标值（绝不回退到旧时间，也不乱闪）
                 setCurrentTime(pending.target)
             }
+        } else if let protectUntil = seekSettleProtectUntil {
+            if Date() < protectUntil {
+                // 保护期内：时间只允许单调向前推进（或原地不动），拒绝 VLC 缓存回跳
+                if vlcTime >= currentTime - 0.3 {
+                    setCurrentTime(vlcTime)
+                }
+            } else {
+                seekSettleProtectUntil = nil
+                setCurrentTime(vlcTime)
+            }
         } else {
-            setCurrentTime(vlcTime)
+            // 正常播放态同样防小幅回跳抖动（HLS 分片切换时 VLC time 偶有 <0.6s 的小幅回落，忽略之避免进度条跳动感）
+            if vlcTime >= currentTime - 0.6 || abs(vlcTime - currentTime) > 3.0 {
+                setCurrentTime(vlcTime)
+            }
         }
 
         let length = Double(mediaPlayer.media?.length.intValue ?? 0) / 1000.0
@@ -724,7 +739,12 @@ final class PlayerEngine: NSObject, ObservableObject {
 
 extension PlayerEngine: VLCMediaPlayerDelegate {
     @objc func mediaPlayerTimeChanged(_ aNotification: Notification) {
-        // VLCKit 时间事件约 4Hz；比 0.5s 定时器更跟手，seek 结算也更快
+        // seek 未结算/冷却保护期间不响应高频 timeChanged 事件（避免与 0.5s tick 并发读不同缓存时间造成回跳闪烁）
+        guard pendingSeek == nil, seekSettleProtectUntil == nil || Date() >= seekSettleProtectUntil! else { return }
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.refreshTime() }
+            return
+        }
         refreshTime()
     }
 

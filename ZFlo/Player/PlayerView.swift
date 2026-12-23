@@ -32,6 +32,7 @@ struct PlayerView: View {
     @State private var speedMenuOpen = false
     @State private var showingTools = false
     @State private var scrubbing = false
+    @AppStorage("zflo.playerDoubleTapSeekEnabled") private var doubleTapSeekEnabled = true
     /// 长按临时 2 倍速前的状态：松手后恢复原倍速与播放/暂停状态
     @State private var longPressSavedRate: Float? = nil
     @State private var longPressWasPlaying = false
@@ -67,6 +68,7 @@ struct PlayerView: View {
                 onPanEnd: {
                     handlePanEnd()
                 },
+                doubleTapEnabled: doubleTapSeekEnabled,
                 topBarHeight: 86,
                 bottomBarHeight: 152,
                 controlsAreVisible: controlsVisible
@@ -91,7 +93,19 @@ struct PlayerView: View {
             }
 
             if let hud {
-                hudView(hud)
+                VStack {
+                    if hud.placement == .top {
+                        hudView(hud)
+                            .padding(.top, 72)
+                    } else {
+                        Spacer()
+                        hudView(hud)
+                        Spacer()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+                .zIndex(3)
             }
 
             if presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
@@ -442,9 +456,9 @@ struct PlayerView: View {
         .allowsHitTesting(false)
     }
 
-    private func showHUD(icon: String, text: String, duration: Double = 0.8) {
+    private func showHUD(icon: String, text: String, duration: Double = 0.8, placement: PlayerHUD.Placement = .center) {
         hudTimer?.cancel()
-        hud = PlayerHUD(icon: icon, text: text)
+        hud = PlayerHUD(icon: icon, text: text, placement: placement)
         let work = DispatchWorkItem { hud = nil }
         hudTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
@@ -505,6 +519,7 @@ struct PlayerView: View {
     // MARK: - 手势回调（UIKit 层派发）
 
     private func handleDoubleTap(at location: CGPoint) {
+        guard doubleTapSeekEnabled else { return }
         let width = max(1, UIScreen.main.bounds.width)
         if location.x < width * 0.33 {
             seek(by: -10)
@@ -516,7 +531,6 @@ struct PlayerView: View {
         }
     }
 
-    /// 长按画面：临时 2 倍速；松手恢复原倍速与播放状态（带 HUD 提示）
     private func handleLongPressSpeed(_ pressing: Bool) {
         if pressing {
             guard longPressSavedRate == nil else { return }
@@ -528,14 +542,13 @@ struct PlayerView: View {
                 presentation.engine.resume()
             }
             cancelAutoHide()
-            showHUD(icon: "forward.fill", text: "2x 倍速播放中", duration: 120)
+            showHUD(icon: "forward.fill", text: "2倍速播放中", duration: 1.0, placement: .top)
         } else if let saved = longPressSavedRate {
             longPressSavedRate = nil
             presentation.setRate(saved)
             if !longPressWasPlaying {
                 presentation.engine.pause()
             }
-            cancelHUD()
             scheduleAutoHide()
         }
     }
@@ -697,8 +710,10 @@ struct PlayerView: View {
 // MARK: - HUD 模型
 
 struct PlayerHUD: Equatable {
+    enum Placement { case center, top }
     let icon: String
     let text: String
+    var placement: Placement = .center
 }
 
 // MARK: - UIKit 手势识别层（核心：绝不拦截 UIButton / UIControl 的触摸）
@@ -798,10 +813,13 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    var doubleTapEnabled: Bool = true
+
     // MARK: UIGestureRecognizerDelegate
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        true
+        if gestureRecognizer === doubleTap { return doubleTapEnabled }
+        return true
     }
 
     /// 顶栏/底栏控制区高度：控制栏可见时这些区域内的触摸绝不交给画面手势
@@ -855,6 +873,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     var onPanBegin: (CGPoint) -> Void
     var onPanChange: (CGSize, CGPoint) -> Void
     var onPanEnd: () -> Void
+    var doubleTapEnabled: Bool = true
     var topBarHeight: CGFloat = 0
     var bottomBarHeight: CGFloat = 0
     var controlsAreVisible: Bool = false
@@ -876,6 +895,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         v.onPanBegin = onPanBegin
         v.onPanChange = onPanChange
         v.onPanEnd = onPanEnd
+        v.doubleTapEnabled = doubleTapEnabled
         v.topBarHeight = topBarHeight
         v.bottomBarHeight = bottomBarHeight
         v.controlsAreVisible = controlsAreVisible
@@ -902,11 +922,9 @@ struct PlayerProgressBar: View {
                 enabled: duration > 1,
                 onEditingChanged: { editing in
                     onScrubbingChanged(editing)
-                    if !editing {
-                        // 松手后短暂保留预览值，等 pendingSeek 接管显示
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            previewTime = nil
-                        }
+                    if !editing, let target = previewTime {
+                        // 松手后保留预览值直到引擎时间追到目标附近才交接（杜绝提前清空导致进度条跳回旧位置乱闪）
+                        schedulePreviewRelease(expected: target)
                     }
                 },
                 onValueChanged: { value, isFinal in
@@ -927,6 +945,26 @@ struct PlayerProgressBar: View {
                 Text(duration > 0 ? Formatters.duration(duration) : "--:--")
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundColor(.white.opacity(0.7))
+            }
+        }
+    }
+
+    @State private var releaseToken = 0
+
+    private func schedulePreviewRelease(expected: Double) {
+        releaseToken += 1
+        let token = releaseToken
+        pollRelease(expected: expected, token: token, elapsed: 0)
+    }
+
+    private func pollRelease(expected: Double, token: Int, elapsed: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard token == releaseToken, previewTime != nil else { return }
+            // 引擎显示时间已进入目标 ±1.5 秒范围即平滑交接；最多保留 6 秒兜底
+            if abs(time - expected) <= 1.5 || elapsed >= 6.0 {
+                previewTime = nil
+            } else {
+                pollRelease(expected: expected, token: token, elapsed: elapsed + 0.15)
             }
         }
     }
@@ -1026,6 +1064,7 @@ struct ProgressSliderRepresentable: UIViewRepresentable {
 
 struct PlayerToolsSheet: View {
     @ObservedObject var presentation: PlayerPresentation
+    @AppStorage("zflo.playerDoubleTapSeekEnabled") private var doubleTapSeekEnabled = true
     @Environment(\.dismiss) private var dismiss
     @State private var snapshotMessage: String?
 
@@ -1045,6 +1084,7 @@ struct PlayerToolsSheet: View {
         NavigationStack {
             List {
                 Section("播放") {
+                    Toggle("双击屏幕左右快进 / 快退 10 秒", isOn: $doubleTapSeekEnabled)
                     HStack(spacing: 12) {
                         Image(systemName: presentation.engine.isMuted || presentation.engine.volume <= 0.001
                               ? "speaker.slash.fill" : "speaker.wave.2.fill")
