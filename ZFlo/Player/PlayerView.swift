@@ -936,6 +936,24 @@ struct PlayerProgressBar: View {
     }
 }
 
+/// 支持点击轨道直接跳转的 UISlider（默认 UISlider 只能按住圆点拖动，点空白处不跳值）
+final class TappableSlider: UISlider {
+    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let track = trackRect(forBounds: bounds)
+        let thumb = thumbRect(forBounds: bounds, trackRect: track, value: value)
+        let pt = touch.location(in: self)
+        // 点在滑块外（轨道任意位置）：立即把滑块移到点击对应的比例位置
+        if !thumb.insetBy(dx: -10, dy: -14).contains(pt) {
+            let span = max(1, track.width)
+            let ratio = max(0, min(1, (pt.x - track.origin.x) / span))
+            let newValue = minimumValue + Float(ratio) * (maximumValue - minimumValue)
+            setValue(newValue, animated: false)
+            sendActions(for: .valueChanged)
+        }
+        return super.beginTracking(touch, with: event)
+    }
+}
+
 struct ProgressSliderRepresentable: UIViewRepresentable {
     let value: Double
     let maximum: Double
@@ -966,7 +984,7 @@ struct ProgressSliderRepresentable: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UISlider {
-        let s = UISlider()
+        let s = TappableSlider()
         context.coordinator.slider = s
         s.minimumValue = 0
         s.maximumValue = Float(max(maximum, 1))

@@ -144,15 +144,13 @@ final class PlayerEngine: NSObject, ObservableObject {
         media.addOption(":live-caching=\(isLoopbackProxy ? 400 : 600)")
         media.addOption(":rtsp-timeout=10000")
         media.addOption(":http-reconnect=true")
-        // 反汇编确认 libvlc 有 input-fast-seek（默认 false 走片内逐帧 preroll 解码非常慢），开启后 seek 直接跳关键帧秒定位
-        media.addOption(":input-fast-seek=true")
-        // adaptive-logic 合法值为 predictive / nearoptimal / lowest 等（非法值会意外回退到 NearOptimal），这里用 predictive 默认稳定逻辑
+        // 精确 seek：绝不开启 :input-fast-seek（它会停在关键帧导致 6:35 跳成 6:05）；
+        // 也不使用 :start-time（libvlc 的 start-time 按 demux 分片起点跳转，同样会提前几十秒开播）。
+        // 续播统一在起播后立即执行一次精确 seek（exact=true）校准到目标秒数。
         if !isLoopbackProxy {
             media.addOption(":adaptive-logic=predictive")
         }
-        // 用 VLC 原生 :start-time 直接定位续播点（一次起播到位）
         if resumeAt > 0 {
-            media.addOption(String(format: ":start-time=%.2f", resumeAt))
             pendingStart = resumeAt
         }
         if let referer, !referer.isEmpty {
@@ -288,24 +286,22 @@ final class PlayerEngine: NSObject, ObservableObject {
         target = min(target, Double(Int32.max - 1000) / 1000.0)
         guard target.isFinite else { return }
 
-        // 连续拖动/连续点快进时重置上次未完成 seek 的起点为当前显示时间，保证方向判断正确
-        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
-        isEnded = false
-        setCurrentTime(target)
-        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
-        isEnded = false
-        setCurrentTime(target)
-        // 合并连续快进点击：150ms 内多次快进只下发最后一次 seek 给 VLC，
-        // 避免每点一下快进 10 秒就 flush 重拉一次分片（点 3 下触发 3 次完整加载）
+        // 精确 seek：立即下发目标时间给 VLC（无防抖延迟、无 fast-seek 关键帧近似），
+        // 确保拖到 6:35 就精确在 6:35 播放，不会先落到 6:05 的分片/关键帧上。
         pendingSeekWork?.cancel()
-        let targetMs = target
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.mediaPlayer.time = self.makeVLCTime(targetMs)
-        }
-        pendingSeekWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        pendingSeekWork = nil
+        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
+        isEnded = false
+        setCurrentTime(target)
+        mediaPlayer.time = makeVLCTime(target)
         onSeek?(target)
+    }
+
+    /// 精确 seek 到目标秒数：若底层 input 尚未建立（start 瞬间），挂起 pendingStart 在 .playing 回调里立即补发一次精确 seek
+    private func preciseSeekNow(to target: Double) {
+        pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
+        setCurrentTime(target)
+        mediaPlayer.time = makeVLCTime(target)
     }
 
     // MARK: - 缓冲菊花防闪烁（仅在持续缓冲 > 0.6 秒且正在播放时才显示）
@@ -598,9 +594,8 @@ final class PlayerEngine: NSObject, ObservableObject {
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                if abs(vlcCurrentSeconds() - target) > 12 {
-                    seek(to: target)
-                }
+                // 起播后立即精确 seek 到续播秒数（避免 :start-time 落在分片起点先播 6:05 的问题）
+                preciseSeekNow(to: target)
             }
         } else if userPaused && mediaPlayer.isPlaying {
             // 用户刚点了暂停，VLC 底层还在播放：再补一次强制暂停确保画面真正停住
@@ -653,7 +648,8 @@ final class PlayerEngine: NSObject, ObservableObject {
             } else if userPaused || mediaPlayer.state == .paused {
                 // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
                 setCurrentTime(pending.target)
-            } else if Date().timeIntervalSince(pending.issuedAt) > 5.0 || (!isPlaying && Date().timeIntervalSince(pending.issuedAt) > 2.5) {
+            } else if Date().timeIntervalSince(pending.issuedAt) > 8.0 {
+                // 8 秒内一律以目标位置为准（UI 不回跳到 6:05），超时才接受实际位置；绝不自动补发重 seek
                 pendingSeek = nil
                 setCurrentTime(vlcTime)
             } else {
@@ -771,9 +767,8 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                if abs(vlcCurrentSeconds() - target) > 12 {
-                    seek(to: target)
-                }
+                // 起播后立即精确 seek 到续播秒数（避免 :start-time 落在分片起点先播 6:05 的问题）
+                preciseSeekNow(to: target)
             }
         case .paused:
             setBuffering(false, delayShow: false)
