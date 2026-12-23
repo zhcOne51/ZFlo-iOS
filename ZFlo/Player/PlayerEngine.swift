@@ -130,23 +130,25 @@ final class PlayerEngine: NSObject, ObservableObject {
         media.addOption(":avcodec-hw=videotoolbox")
         let isNetwork = url.scheme?.hasPrefix("http") == true || url.scheme?.hasPrefix("rtmp") == true
         let isLoopbackProxy = url.host == "127.0.0.1" || url.host == "localhost"
+        // 反汇编确认：libvlc network-caching(ms) 就是起播/每次 seek 必须攒满的媒体时长（pts_delay），
+        // 调大反而导致每次快进黑屏等 N 秒才出画面！本地预取代理走 400ms，直连 HLS 走 650ms（快速出首帧，后台继续拉分片）。
         let networkCache: Int
         if isLoopbackProxy {
-            // 本地并发预取代理：数据就在本机磁盘，1.5s 起播缓存实现秒开且播放顺滑
-            networkCache = 1500
+            networkCache = 400
         } else if isNetwork {
-            // 直连慢源：加大缓冲到 5 秒减少断粮
-            networkCache = 5000
+            networkCache = 650
         } else {
             networkCache = 300
         }
         media.addOption(":network-caching=\(networkCachingOverride ?? networkCache)")
-        media.addOption(":live-caching=\(isLoopbackProxy ? 600 : 2000)")
+        media.addOption(":live-caching=\(isLoopbackProxy ? 400 : 600)")
         media.addOption(":rtsp-timeout=10000")
         media.addOption(":http-reconnect=true")
-        // 直连走默认自适应；本地代理直接拉唯一源避免 adaptive 切级重拉 manifest
+        // 反汇编确认 libvlc 有 input-fast-seek（默认 false 走片内逐帧 preroll 解码非常慢），开启后 seek 直接跳关键帧秒定位
+        media.addOption(":input-fast-seek=true")
+        // adaptive-logic 合法值为 predictive / nearoptimal / lowest 等（非法值会意外回退到 NearOptimal），这里用 predictive 默认稳定逻辑
         if !isLoopbackProxy {
-            media.addOption(":adaptive-logic=default")
+            media.addOption(":adaptive-logic=predictive")
         }
         // 用 VLC 原生 :start-time 直接定位续播点（一次起播到位）
         if resumeAt > 0 {
@@ -596,7 +598,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                if abs(vlcCurrentSeconds() - target) > 3 {
+                if abs(vlcCurrentSeconds() - target) > 12 {
                     seek(to: target)
                 }
             }
@@ -651,8 +653,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             } else if userPaused || mediaPlayer.state == .paused {
                 // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
                 setCurrentTime(pending.target)
-            } else if Date().timeIntervalSince(pending.issuedAt) > 2.5 {
-                // 超时直接结算到 VLC 真实位置：绝不自动补发 seek（重复 seek 会反复清缓冲，造成「正在加载」连续闪屏）
+            } else if Date().timeIntervalSince(pending.issuedAt) > 5.0 || (!isPlaying && Date().timeIntervalSince(pending.issuedAt) > 2.5) {
                 pendingSeek = nil
                 setCurrentTime(vlcTime)
             } else {
@@ -770,7 +771,7 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
             if pendingStart > 1 {
                 let target = pendingStart
                 pendingStart = 0
-                if abs(vlcCurrentSeconds() - target) > 3 {
+                if abs(vlcCurrentSeconds() - target) > 12 {
                     seek(to: target)
                 }
             }

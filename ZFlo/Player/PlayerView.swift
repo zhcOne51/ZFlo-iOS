@@ -35,6 +35,7 @@ struct PlayerView: View {
     /// 长按临时 2 倍速前的状态：松手后恢复原倍速与播放/暂停状态
     @State private var longPressSavedRate: Float? = nil
     @State private var longPressWasPlaying = false
+    @State private var fullscreenMode: PlayerFullscreenMode = .autoRotate
 
     private enum DragAxis { case horizontal, vertical }
     private let speedRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
@@ -151,6 +152,9 @@ struct PlayerView: View {
                 cancelAutoHide()
                 cancelHUD()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .zfloFullscreenModeChanged)) { _ in
+            fullscreenMode = PlayerWindowController.shared.fullscreenMode
         }
         .sheet(isPresented: $showingTools) {
             PlayerToolsSheet(presentation: presentation)
@@ -317,6 +321,18 @@ struct PlayerView: View {
                 .buttonStyle(.glass)
                 .buttonBorderShape(.capsule)
                 .accessibilityLabel("播放速度 \(rateLabel)")
+
+                // 全屏按钮：横屏视频进入横屏全屏，竖屏视频进入竖屏全屏；再次点击退出全屏恢复自动旋转
+                Button {
+                    toggleFullscreenMode()
+                } label: {
+                    Image(systemName: isFullscreenLocked ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 16, weight: .bold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(isFullscreenLocked ? "退出全屏" : "全屏观看")
             }
         }
         .padding(.horizontal, 16)
@@ -332,6 +348,33 @@ struct PlayerView: View {
     private var playIcon: String {
         if presentation.engine.isEnded { return "arrow.counterclockwise" }
         return presentation.isPlaying ? "pause.fill" : "play.fill"
+    }
+
+    private var isFullscreenLocked: Bool {
+        fullscreenMode != .autoRotate
+    }
+
+    private func toggleFullscreenMode() {
+        speedMenuOpen = false
+        let targetMode: PlayerFullscreenMode
+        switch fullscreenMode {
+        case .autoRotate:
+            // 按视频原始宽高决定：横屏视频横屏全屏，竖屏视频竖屏全屏
+            let size = presentation.engine.mediaPlayer.videoSize
+            if size.width > 0, size.height > 0, size.width >= size.height {
+                targetMode = .landscape
+            } else if size.width > 0, size.height > 0, size.height > size.width {
+                targetMode = .portrait
+            } else {
+                // 视频尺寸尚未解析出来（例如刚起播）：根据屏幕当前方向兜底判断
+                targetMode = UIScreen.main.bounds.width > UIScreen.main.bounds.height ? .landscape : .portrait
+            }
+        case .portrait, .landscape:
+            targetMode = .autoRotate
+        }
+        fullscreenMode = targetMode
+        PlayerWindowController.shared.fullscreenMode = targetMode
+        scheduleAutoHide()
     }
 
     private var rateLabel: String {

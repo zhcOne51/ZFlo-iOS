@@ -281,7 +281,7 @@ final class PlayerPresentation: ObservableObject, Identifiable {
                     guard let self, seq == self.loadSeq, !self.isClosed else { return }
                     let finalURL = localProxyURL?.absoluteString ?? key
                     // 走本地代理时分片已由后台并发预取落盘，本地读取极快；network-caching 设 1500ms 保持播放顺滑不抖
-                    self.engine.networkCachingOverride = (localProxyURL != nil) ? 1500 : nil
+                    self.engine.networkCachingOverride = (localProxyURL != nil) ? 400 : 650
                     self.engine.play(urlString: finalURL,
                                      fromStart: fromStart,
                                      resume: resume,
@@ -295,7 +295,7 @@ final class PlayerPresentation: ObservableObject, Identifiable {
                             guard let self, seq == self.loadSeq, !self.isClosed else { return }
                             let targetStart = resume > 0 ? resume : 0
                             if self.engine.isBuffering && abs(self.engine.currentTime - targetStart) < 1.5 && self.engine.errorMessage == nil {
-                                self.engine.networkCachingOverride = 4000
+                                self.engine.networkCachingOverride = 650
                                 self.engine.play(urlString: originalKey,
                                                  fromStart: fromStart,
                                                  resume: resume,
