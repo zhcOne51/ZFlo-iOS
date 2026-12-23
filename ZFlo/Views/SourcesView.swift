@@ -22,6 +22,7 @@ struct SourcesView: View {
     @State private var pickerVideo: VideoFile?
     @State private var loadSeq = 0
     @State private var reloadWork: DispatchWorkItem?
+    @State private var lastAutoLoadAt: Date = .distantPast
 
     var body: some View {
         NavigationStack {
@@ -117,16 +118,17 @@ struct SourcesView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .zfloSourceDidUpdate)) { _ in
-                // 批量刷新会连续发多次通知：防抖成一次 reload，避免 N 次全表查询/网格重建
+                // 不可见的片源 Tab 不触发全表重算；批量刷新通知用尾随防抖（静默 0.8s 后只刷一次）
+                guard appState.currentTab == .sources else { return }
                 reloadWork?.cancel()
                 let work = DispatchWorkItem {
-                    DispatchQueue.main.async {
+                    Task { @MainActor in
                         reloadSources()
                         loadVideos()
                     }
                 }
                 reloadWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
             }
         }
     }
@@ -204,9 +206,12 @@ struct SourcesView: View {
                 onPlay: handleTap,
                 onRefresh: { await refreshCurrent() },
                 onItemAppear: { index in
-                    // 无感下滑：接近底部 12 张卡时自动补下一页；隐藏的 tab 不触发
-                    guard appState.currentTab == .sources else { return }
-                    if index >= videos.count - 12 { loadMore() }
+                    // 无感下滑：接近底部时自动补下一页；隐藏 tab 不触发，且限制最小间隔防止短列表连环翻页刷爆数据库
+                    guard appState.currentTab == .sources, !loadingMore, hasMore else { return }
+                    guard index >= videos.count - 12 else { return }
+                    guard Date().timeIntervalSince(lastAutoLoadAt) > 1.5 else { return }
+                    lastAutoLoadAt = Date()
+                    loadMore()
                 },
                 header: AnyView(countRow),
                 footer: AnyView(GridFooter(loading: loadingMore,
@@ -225,17 +230,20 @@ struct SourcesView: View {
 
     private func reloadSources() {
         // 订阅源本身没有视频条目（视频挂在派生子源上），不能出现在 chips 里
-        sources = Database.shared.allSources()
+        let all = Database.shared.allSources()
+        let filtered = all
             .filter { $0.enabled && !$0.isSubscription }
             .sorted { lhs, rhs in
                 lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
+        sources = filtered
         // 当前选中的源被删除/禁用后回到「全部源」，避免一直显示空列表
-        if scope != "all", !sources.contains(where: { $0.id == scope }) {
+        if scope != "all", !filtered.contains(where: { $0.id == scope }) {
             scope = "all"
         }
-        total = scopedSources.reduce(0) { $0 + $1.itemCount }
-        hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+        let targets = scope == "all" ? filtered : filtered.filter { $0.id == scope }
+        total = targets.reduce(0) { $0 + $1.itemCount }
+        hasMore = targets.contains { SourceService.shared.hasMore(sourceId: $0.id, knownSource: $0) }
     }
 
     private func loadVideos() {
@@ -243,32 +251,31 @@ struct SourcesView: View {
         loadSeq += 1
         let seq = loadSeq
         let currentScope = scope
-        Task {
+        let scopeSources = scopedSources
+        // 数据库全表读取、排序、跨源正则去重全部放后台线程，绝不在主线程跑
+        Task.detached(priority: .userInitiated) {
             let list: [VideoFile]
             if currentScope == "all" {
                 list = Database.shared.allVideos().filter(\.isSource)
             } else {
                 list = Database.shared.sourceVideos(sourceId: currentScope)
             }
-            let sorted = sortByLoadOrder(list)
+            let sorted = list.sorted { lhs, rhs in
+                let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
+                if b1 != b2 { return b1 < b2 }
+                return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
+            }
             let deduped = SourceDedupe.dedupe(sorted)
+            let targetHasMore = scopeSources.contains { SourceService.shared.hasMore(sourceId: $0.id, knownSource: $0) }
+            let targetTotal = scopeSources.reduce(0) { $0 + $1.itemCount }
             await MainActor.run {
                 // 快速切换 chips 时，只接受最新一次请求的结果
                 guard seq == loadSeq else { return }
                 videos = deduped
-                total = scopedSources.reduce(0) { $0 + $1.itemCount }
-                hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                total = targetTotal
+                hasMore = targetHasMore
                 loading = false
             }
-        }
-    }
-
-    private func sortByLoadOrder(_ list: [VideoFile]) -> [VideoFile] {
-        // 源视频不排序：按全局追加序号连续追加，新抓的在最底部
-        list.sorted { lhs, rhs in
-            let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
-            if b1 != b2 { return b1 < b2 }
-            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
         }
     }
 
@@ -276,8 +283,8 @@ struct SourcesView: View {
     private func loadMore() {
         guard hasMore, !loadingMore else { return }
         loadingMore = true
+        let targets = scopedSources
         Task {
-            let targets = scopedSources.filter { SourceService.shared.hasMore(sourceId: $0.id) }
             var fetched = 0
             for source in targets {
                 let count = await SourceService.shared.loadMore(sourceId: source.id)
@@ -287,9 +294,8 @@ struct SourcesView: View {
             }
             await MainActor.run {
                 loadingMore = false
-                hasMore = scopedSources.contains { SourceService.shared.hasMore(sourceId: $0.id) }
+                hasMore = targets.contains { SourceService.shared.hasMore(sourceId: $0.id) }
                 if fetched > 0 { loadVideos() }
-                // 源站连续空页：hasMore 已被 loadMore 内部置 false，界面自动停住
             }
         }
     }
@@ -933,31 +939,32 @@ struct SourceDetailView: View {
 
     private func reload() async {
         await MainActor.run { loading = true; error = nil }
-        if let fresh = Database.shared.source(id: source.id) {
-            await MainActor.run { currentSource = fresh }
-        }
-
-        if currentSource.isSubscription {
-            let list = Database.shared.sources(originSourceId: currentSource.id)
-            await MainActor.run {
-                children = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                loading = false
+        let sourceId = source.id
+        // 所有数据库读取与排序在后台线程完成，避免 .task / onReceive 频繁触发主线程全表查询
+        let result = await Task.detached(priority: .userInitiated) {
+            () -> (SourceItem?, [SourceItem], [VideoFile], Bool, String?) in
+            let fresh = Database.shared.source(id: sourceId)
+            guard let current = fresh else { return (nil, [], [], false, nil) }
+            if current.isSubscription {
+                let list = Database.shared.sources(originSourceId: current.id)
+                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                return (current, list, [], false, nil)
             }
-            return
-        }
-
-        let list = Database.shared.sourceVideos(sourceId: currentSource.id).sorted { lhs, rhs in
-            let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
-            if b1 != b2 { return b1 < b2 }
-            return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
-        }
+            let list = Database.shared.sourceVideos(sourceId: current.id).sorted { lhs, rhs in
+                let b1 = lhs.sourceBatch ?? 0, b2 = rhs.sourceBatch ?? 0
+                if b1 != b2 { return b1 < b2 }
+                return (lhs.sourceOrder ?? 0) < (rhs.sourceOrder ?? 0)
+            }
+            let more = SourceService.shared.hasMore(sourceId: current.id, knownSource: current)
+            return (current, [], list, more, current.lastError)
+        }.value
         await MainActor.run {
-            videos = list
-            hasMore = SourceService.shared.hasMore(sourceId: currentSource.id)
+            if let fresh = result.0 { currentSource = fresh }
+            children = result.1
+            videos = result.2
+            hasMore = result.3
             loading = false
-            if list.isEmpty, let lastError = Database.shared.source(id: currentSource.id)?.lastError {
-                error = lastError
-            }
+            if result.2.isEmpty, let lastError = result.4 { error = lastError }
         }
     }
 

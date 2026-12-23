@@ -5,18 +5,65 @@ import GRDB
 final class Database {
     static let shared = Database()
 
-    private(set) var dbQueue: DatabaseQueue!
+    // 用 DatabasePool（WAL 模式）替代单连接 DatabaseQueue：
+    // 后台源刷新大批写事务执行时，UI 主线程的 dbQueue.read 走独立只读快照连接，
+    // 不再需要排在写事务后面干等（这是片源刷新/翻页时 App 频繁卡死的主因之一）。
+    // 所有读统一走 unsafeReentrantRead：当调用链已在 read/write 闭包内时自动复用当前连接，
+    // 避免 GRDB 默认 read 的 "Database methods are not reentrant" 崩溃。
+    // 注意：禁止在 write 闭包内调用 Database.shared 的写方法（write 不可重入）。
+    private(set) var dbQueue: DatabasePool!
 
-    private init() {}
+    // 全表快照缓存：videos 与 sources 分开失效（刷新源只动 videos/少量 sources 字段），
+    // 并加 0.8s 短 TTL 吸收高频写入风暴；代次校验防止慢读回填覆盖新缓存。
+    private let snapshotLock = NSLock()
+    private var videosGeneration = 0
+    private var sourcesGeneration = 0
+    private var cachedAllVideos: (gen: Int, at: TimeInterval, value: [VideoFile])?
+    private var cachedAllSources: (gen: Int, at: TimeInterval, value: [SourceItem])?
+    private let snapshotTTL: TimeInterval = 0.8
+
+    private func invalidateVideosSnapshot() {
+        snapshotLock.lock()
+        videosGeneration &+= 1
+        cachedAllVideos = nil
+        snapshotLock.unlock()
+    }
+
+    private func invalidateSourcesSnapshot() {
+        snapshotLock.lock()
+        sourcesGeneration &+= 1
+        cachedAllSources = nil
+        snapshotLock.unlock()
+    }
+
+    private static func makeConfiguration() -> Configuration {
+        var config = Configuration()
+        config.journalMode = .wal
+        // SQLite 遇到写锁冲突时最多等待 2 秒而不是立即失败/长时间自旋
+        config.busyMode = .timeout(2)
+        return config
+    }
+
+    private static func openPool() -> DatabasePool {
+        if let pool = try? DatabasePool(path: FileSystem.dbURL.path, configuration: makeConfiguration()) {
+            return pool
+        }
+        // DatabasePool 强制 WAL 且要求多连接共享同一磁盘文件，不能用 ":memory:"：
+        // 磁盘原库打不开时回退临时目录磁盘库。
+        let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("zflo-fallback.sqlite")
+        do {
+            return try DatabasePool(path: fallback.path, configuration: makeConfiguration())
+        } catch {
+            fatalError("ZFlo 无法打开任何数据库文件: \(error)")
+        }
+    }
+
+    private init() {
+        dbQueue = Self.openPool()
+    }
 
     func migrate() {
-        let url = FileSystem.dbURL
-        if let queue = try? DatabaseQueue(path: url.path) {
-            dbQueue = queue
-        } else {
-            // 回退内存库（极端情况），保证 App 不崩；仍然要建表，否则所有写入都会失败
-            dbQueue = try! DatabaseQueue()
-        }
+        if dbQueue == nil { dbQueue = Self.openPool() }
         do {
         try dbQueue.write { db in
             if (try? db.tableExists("videos")) != true {
@@ -206,6 +253,7 @@ final class Database {
     // MARK: - 便捷写入
 
     func upsertVideo(_ v: VideoFile) {
+        defer { invalidateVideosSnapshot() }
         try? dbQueue.write { db in
             // path 列带 UNIQUE：同一播放地址被多个源收录时，先让位给当前条目，
             // 否则 upsert 会因唯一约束失败（旧实现会静默丢整条记录）
@@ -215,29 +263,28 @@ final class Database {
         }
     }
 
-    /// 批量写入（单事务）：源刷新一次几百上千条时避免逐条事务
+    /// 批量写入（单事务）：先一次性查出冲突 path 的 id 批量删除，再逐条 upsert，避免上千次逐条 DELETE
     func upsertVideos(_ videos: [VideoFile]) {
         guard !videos.isEmpty else { return }
+        defer { invalidateVideosSnapshot() }
         try? dbQueue.write { db in
+            try Self.deleteConflictingPaths(db, videos: videos)
             for v in videos {
-                try db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
-                               arguments: [v.path, v.id])
                 try v.upsert(db)
             }
         }
     }
 
-    /// 原子替换某个源的全部条目：先删旧、再批量写入，避免刷新中途失败留下半套数据。
-    /// 返回是否至少成功写入（调用方据此决定不要把源标成 active）。
+    /// 原子替换某个源的全部条目：先删旧、批量清理跨源同 path 冲突、再批量写入。
     @discardableResult
     func replaceVideos(ofSource sourceId: String, with videos: [VideoFile]) -> Bool {
+        defer { invalidateVideosSnapshot() }
         var succeeded = false
         do {
             try dbQueue.write { db in
                 try VideoFile.filter(Column("sourceId") == sourceId).deleteAll(db)
+                try Self.deleteConflictingPaths(db, videos: videos)
                 for v in videos {
-                    try db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
-                                   arguments: [v.path, v.id])
                     try v.upsert(db)
                 }
             }
@@ -247,84 +294,161 @@ final class Database {
             #if DEBUG
             print("[Database] replaceVideos failed for \(sourceId): \(error)")
             #endif
-            try? dbQueue.write { db in
-                try VideoFile.filter(Column("sourceId") == sourceId).deleteAll(db)
-                for v in videos {
-                    try? db.execute(sql: "DELETE FROM videos WHERE path = ? AND id <> ?",
-                                    arguments: [v.path, v.id])
-                    try? v.insert(db)
+            // 回退：分批事务 upsert，单批失败跳过而不是全表反复扫描；成功标志按真实事务结果统计
+            for chunkStart in stride(from: 0, to: videos.count, by: 100) {
+                let end = min(chunkStart + 100, videos.count)
+                let chunk = Array(videos[chunkStart..<end])
+                if let ok = try? dbQueue.write({ db -> Bool in
+                    for v in chunk { try v.upsert(db) }
+                    return true
+                }), ok == true {
+                    succeeded = true
                 }
-                succeeded = true
             }
         }
         return succeeded
     }
 
+    private static func deleteConflictingPaths(_ db: GRDB.Database, videos: [VideoFile]) throws {
+        guard !videos.isEmpty else { return }
+        // 一次拉取全部 (id, path) 在内存比对，比逐条 SQL 查冲突快得多
+        let rows = try Row.fetchAll(db, sql: "SELECT id, path FROM videos")
+        var pathToExistingID: [String: String] = [:]
+        for row in rows {
+            if let p = row["path"] as? String, let i = row["id"] as? String {
+                pathToExistingID[p] = i
+            }
+        }
+        var conflictingIDs = Set<String>()
+        for v in videos {
+            if let existingID = pathToExistingID[v.path], existingID != v.id {
+                conflictingIDs.insert(existingID)
+            }
+        }
+        guard !conflictingIDs.isEmpty else { return }
+        let ids = Array(conflictingIDs)
+        // SQLite 单条语句变量上限保护：按 400 个一批删除
+        var index = 0
+        while index < ids.count {
+            let end = min(index + 400, ids.count)
+            let batch = Array(ids[index..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            try db.execute(sql: "DELETE FROM videos WHERE id IN (\(placeholders))",
+                           arguments: StatementArguments(batch))
+            index = end
+        }
+    }
+
     func deleteVideo(path: String) {
+        invalidateVideosSnapshot()
         try? dbQueue.write { db in
             try VideoFile.filter(Column("path") == path).deleteAll(db)
         }
     }
 
     func allVideos() -> [VideoFile] {
-        (try? dbQueue.read { db in try VideoFile.fetchAll(db) }) ?? []
+        let now = Date().timeIntervalSince1970
+        snapshotLock.lock()
+        let cached = cachedAllVideos
+        let gen = videosGeneration
+        snapshotLock.unlock()
+        if let cached, cached.gen == gen, now - cached.at < snapshotTTL { return cached.value }
+        let result = (try? dbQueue.unsafeReentrantRead { db in try VideoFile.fetchAll(db) }) ?? []
+        snapshotLock.lock()
+        if videosGeneration == gen {
+            cachedAllVideos = (gen: gen, at: now, value: result)
+        } else if let newer = cachedAllVideos, newer.at > now {
+            let newerVal = newer.value
+            snapshotLock.unlock()
+            return newerVal
+        }
+        snapshotLock.unlock()
+        return result
     }
 
     func videos(folder: String) -> [VideoFile] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try VideoFile.filter(Column("folderPath") == folder).fetchAll(db)
         }) ?? []
     }
 
     func sourceVideos(sourceId: String) -> [VideoFile] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try VideoFile.filter(Column("sourceId") == sourceId).fetchAll(db)
         }) ?? []
     }
 
+    /// 只取某源的 id 集合与条数（不反序列化整条视频与 JSON 字段），翻页去重时极轻量
+    func sourceVideoIDs(sourceId: String) -> Set<String> {
+        let rows = (try? dbQueue.unsafeReentrantRead { db in
+            try Row.fetchAll(db, sql: "SELECT id FROM videos WHERE sourceId = ?", arguments: [sourceId])
+        }) ?? []
+        return Set(rows.compactMap { $0["id"] as? String })
+    }
+
+    func sourceVideoCount(sourceId: String) -> Int {
+        (try? dbQueue.unsafeReentrantRead { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM videos WHERE sourceId = ?", arguments: [sourceId])
+        }) ?? 0
+    }
+
     func video(path: String) -> VideoFile? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try VideoFile.filter(Column("path") == path).fetchOne(db)
         }
     }
 
     /// 源条目按真实播放地址查找（path 是合成的 `源ID:URL`）
     func video(networkUrl: String) -> VideoFile? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try VideoFile.filter(Column("networkUrl") == networkUrl).fetchOne(db)
         }
     }
 
     func upsertSource(_ s: SourceItem) {
+        invalidateSourcesSnapshot()
         try? dbQueue.write { db in
             try s.upsert(db)
         }
     }
 
     func allSources() -> [SourceItem] {
-        (try? dbQueue.read { db in try SourceItem.fetchAll(db) }) ?? []
+        let now = Date().timeIntervalSince1970
+        snapshotLock.lock()
+        let cached = cachedAllSources
+        let gen = sourcesGeneration
+        snapshotLock.unlock()
+        if let cached, cached.gen == gen, now - cached.at < snapshotTTL { return cached.value }
+        let result = (try? dbQueue.unsafeReentrantRead { db in try SourceItem.fetchAll(db) }) ?? []
+        snapshotLock.lock()
+        if sourcesGeneration == gen {
+            cachedAllSources = (gen: gen, at: now, value: result)
+        }
+        snapshotLock.unlock()
+        return result
     }
 
     func source(id: String) -> SourceItem? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try SourceItem.filter(Column("id") == id).fetchOne(db)
         }
     }
 
     func source(url: String) -> SourceItem? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try SourceItem.filter(Column("url") == url).fetchOne(db)
         }
     }
 
     func sources(originSourceId: String) -> [SourceItem] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try SourceItem.filter(Column("originSourceId") == originSourceId).fetchAll(db)
         }) ?? []
     }
 
     /// 删除源及其全部条目；订阅源会级联删除派生源
     func deleteSource(id: String) {
+        invalidateVideosSnapshot()
         try? dbQueue.write { db in
             let children = try SourceItem.filter(Column("originSourceId") == id).fetchAll(db)
             for child in children {
@@ -337,6 +461,7 @@ final class Database {
     }
 
     func deleteVideos(ofSource id: String) {
+        invalidateVideosSnapshot()
         try? dbQueue.write { db in
             try VideoFile.filter(Column("sourceId") == id).deleteAll(db)
         }
@@ -345,6 +470,7 @@ final class Database {
     /// 删除某个本地目录下的全部视频（移除已授权文件夹时用）。
     /// 用 Swift 前缀判断而不是 SQL LIKE：路径里的 `_`/`%` 会被 LIKE 当通配符误删兄弟目录。
     func deleteLocalVideos(underPath path: String) {
+        invalidateVideosSnapshot()
         let prefix = path.hasSuffix("/") ? path : path + "/"
         try? dbQueue.write { db in
             let rows = try VideoFile.filter(Column("sourceId") == nil).fetchAll(db)
@@ -355,11 +481,11 @@ final class Database {
     }
 
     func allPositions() -> [PlayPosition] {
-        (try? dbQueue.read { db in try PlayPosition.fetchAll(db) }) ?? []
+        (try? dbQueue.unsafeReentrantRead { db in try PlayPosition.fetchAll(db) }) ?? []
     }
 
     func position(key: String) -> PlayPosition? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try PlayPosition.filter(Column("videoKey") == key).fetchOne(db)
         }
     }
@@ -377,13 +503,43 @@ final class Database {
     }
 
     func allPlaylists() -> [Playlist] {
-        (try? dbQueue.read { db in try Playlist.fetchAll(db) }) ?? []
+        (try? dbQueue.unsafeReentrantRead { db in try Playlist.fetchAll(db) }) ?? []
     }
 
     func playlistItems(id: String) -> [PlaylistItem] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try PlaylistItem.filter(Column("playlistId") == id).fetchAll(db)
         }) ?? []
+    }
+
+    /// 一次 SQL GROUP BY 返回所有播放列表的条目数，避免列表/弹窗逐行查询
+    func playlistItemCounts() -> [String: Int] {
+        let rows = (try? dbQueue.unsafeReentrantRead { db in
+            try Row.fetchAll(db, sql: "SELECT playlistId, COUNT(*) AS c FROM playlist_items GROUP BY playlistId")
+        }) ?? []
+        var result: [String: Int] = [:]
+        for row in rows {
+            if let pid = row["playlistId"] as? String {
+                result[pid] = (row["c"] as? Int64).map { Int($0) } ?? (row["c"] as? Int ?? 0)
+            }
+        }
+        return result
+    }
+
+    func deletePlaylist(playlistId: String) {
+        try? dbQueue.write { db in
+            try Playlist.filter(Column("id") == playlistId).deleteAll(db)
+            try PlaylistItem.filter(Column("playlistId") == playlistId).deleteAll(db)
+        }
+    }
+
+    func deletePlaylistItem(playlistId: String, videoPath: String) {
+        try? dbQueue.write { db in
+            try PlaylistItem
+                .filter(Column("playlistId") == playlistId)
+                .filter(Column("videoPath") == videoPath)
+                .deleteAll(db)
+        }
     }
 
     func addPlaylistItem(playlistId: String, videoPath: String) {
@@ -412,7 +568,7 @@ final class Database {
     }
 
     func allFavorites() -> [Favorite] {
-        (try? dbQueue.read { db in try Favorite.fetchAll(db) }) ?? []
+        (try? dbQueue.unsafeReentrantRead { db in try Favorite.fetchAll(db) }) ?? []
     }
 
     func upsertTag(_ t: Tag) {
@@ -422,11 +578,11 @@ final class Database {
     }
 
     func allTags() -> [Tag] {
-        (try? dbQueue.read { db in try Tag.fetchAll(db) }) ?? []
+        (try? dbQueue.unsafeReentrantRead { db in try Tag.fetchAll(db) }) ?? []
     }
 
     func downloadTask(id: String) -> DownloadTask? {
-        try? dbQueue.read { db in
+        try? dbQueue.unsafeReentrantRead { db in
             try DownloadTask.filter(Column("id") == id).fetchOne(db)
         }
     }
@@ -444,7 +600,7 @@ final class Database {
     }
 
     func bookmarks(key: String) -> [Bookmark] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try Bookmark.filter(Column("videoKey") == key).fetchAll(db)
         }) ?? []
     }
@@ -458,7 +614,7 @@ final class Database {
     // MARK: - 统计
 
     func loadStats() -> PlayStatsPayload {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try PlayStatsPayload.fetchOne(db, key: "play")
         }) ?? PlayStatsPayload()
     }
@@ -487,7 +643,7 @@ final class Database {
     }
 
     func searchHistory() -> [String] {
-        (try? dbQueue.read { db in
+        (try? dbQueue.unsafeReentrantRead { db in
             try Row.fetchAll(db, sql: "SELECT query FROM search_history ORDER BY timestamp DESC LIMIT 50")
                 .compactMap { $0["query"] as? String }
         }) ?? []

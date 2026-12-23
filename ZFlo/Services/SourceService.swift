@@ -132,7 +132,7 @@ final class SourceService {
                 if Database.shared.source(id: source.id) != nil {
                     Database.shared.upsertSource(updated)
                 }
-                NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                NotificationCenter.postSourceDidUpdate()
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
 
@@ -169,13 +169,13 @@ final class SourceService {
                     guard let self else { return }
                     _ = await self.mapConcurrent(enabledChildren, limit: self.preferredConcurrency) { child in
                         let result = await self.refresh(source: child, force: force)
-                        NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                        NotificationCenter.postSourceDidUpdate()
                         return result
                     }
-                    NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                    NotificationCenter.postSourceDidUpdate()
                 }
             }
-            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            NotificationCenter.postSourceDidUpdate()
             return SourceRefreshResult(
                 sourceId: source.id,
                 itemCount: derivedCount,
@@ -190,7 +190,7 @@ final class SourceService {
             if Database.shared.source(id: source.id) != nil {
                 Database.shared.upsertSource(updated)
             }
-            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            NotificationCenter.postSourceDidUpdate()
             return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
         }
     }
@@ -325,7 +325,7 @@ final class SourceService {
                 cache[source.id] = CacheEntry(at: now, url: source.url, headersKey: headersKey,
                                               entries: [entry], total: 1)
                 cacheLock.unlock()
-                NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                NotificationCenter.postSourceDidUpdate()
                 return SourceRefreshResult(sourceId: source.id, itemCount: 1, updatedAt: now, success: true)
             }
         }
@@ -433,7 +433,7 @@ final class SourceService {
                 if Database.shared.source(id: source.id) != nil {
                     Database.shared.upsertSource(updated)
                 }
-                NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                NotificationCenter.postSourceDidUpdate()
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
 
@@ -448,7 +448,7 @@ final class SourceService {
                 if Database.shared.source(id: source.id) != nil {
                     Database.shared.upsertSource(updated)
                 }
-                NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+                NotificationCenter.postSourceDidUpdate()
                 return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
             }
 
@@ -480,7 +480,7 @@ final class SourceService {
                                           entries: entries, total: declaredTotal)
             cacheLock.unlock()
 
-            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            NotificationCenter.postSourceDidUpdate()
             return SourceRefreshResult(sourceId: source.id, itemCount: count, updatedAt: now, success: true)
         } catch {
             updated.status = "error"
@@ -489,7 +489,7 @@ final class SourceService {
             if Database.shared.source(id: source.id) != nil {
                 Database.shared.upsertSource(updated)
             }
-            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            NotificationCenter.postSourceDidUpdate()
             return SourceRefreshResult(sourceId: source.id, success: false, error: updated.lastError)
         }
     }
@@ -701,7 +701,7 @@ final class SourceService {
             let declaredPages = readDeclaredPageCount(json)
             let declaredTotal = readDeclaredTotal(json)
 
-            let existingIds = Set(Database.shared.sourceVideos(sourceId: sourceId).map(\.id))
+            let existingIds = Database.shared.sourceVideoIDs(sourceId: sourceId)
             let fresh = entries.filter { !existingIds.contains($0.id) }
 
             if !entries.isEmpty {
@@ -723,26 +723,26 @@ final class SourceService {
             }
             cursorLock.lock(); pageCursors[sourceId] = cursor; cursorLock.unlock()
 
-            let existingCount = Database.shared.sourceVideos(sourceId: sourceId).count
+            let existingCount = Database.shared.sourceVideoCount(sourceId: sourceId)
             var updated = source
             updated.itemCount = max(existingCount, declaredTotal ?? 0)
             updated.pageCursor = PageCursor(nextPage: cursor.nextPage, pageCount: cursor.pageCount)
             updated.updatedAt = Date().timeIntervalSince1970
             Database.shared.upsertSource(updated)
-            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            NotificationCenter.postSourceDidUpdate()
             return fresh.count
         } catch {
             return 0
         }
     }
 
-    /// 该源是否还有下一页（UI 用来决定是否显示「加载更多」）
-    func hasMore(sourceId: String) -> Bool {
+    /// 该源是否还有下一页（UI 用来决定是否显示「加载更多」）。传入已读出的 source 可避免逐源查库。
+    func hasMore(sourceId: String, knownSource: SourceItem? = nil) -> Bool {
         cursorLock.lock()
         let cursor = pageCursors[sourceId]
         cursorLock.unlock()
         guard let cursor else {
-            guard let source = Database.shared.source(id: sourceId) else { return false }
+            guard let source = knownSource ?? Database.shared.source(id: sourceId) else { return false }
             if let stored = source.pageCursor, let pageCount = stored.pageCount {
                 return stored.nextPage <= pageCount
             }
@@ -831,7 +831,8 @@ final class SourceService {
             }
             return (item.id, mapped)
         }
-        let mapDict = Dictionary(uniqueKeysWithValues: groups.map { ($0.0, $0.1) })
+        var mapDict: [String: [VideoFile]] = [:]
+        for (key, list) in groups { mapDict[key] = list }
         var out: [VideoFile] = []
         for item in entries {
             if let resolved = mapDict[item.id] { out.append(contentsOf: resolved) }
@@ -846,7 +847,7 @@ final class SourceService {
         Database.shared.deleteSource(id: id)
         cacheLock.lock(); cache.removeValue(forKey: id); cacheLock.unlock()
         cursorLock.lock(); pageCursors.removeValue(forKey: id); cursorLock.unlock()
-        NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+        NotificationCenter.postSourceDidUpdate()
     }
 
     /// 编辑源：URL / headers / 协议变化时清缓存并删除旧条目，避免刷新拉回旧地址内容
@@ -871,7 +872,7 @@ final class SourceService {
                 Database.shared.upsertSource(updated)
             }
         }
-        NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+        NotificationCenter.postSourceDidUpdate()
     }
 
     func setEnabled(_ enabled: Bool, sourceId: String) {
@@ -888,7 +889,7 @@ final class SourceService {
                 Database.shared.upsertSource(child)
             }
         }
-        NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+        NotificationCenter.postSourceDidUpdate()
     }
 
     // MARK: - 并发工具
@@ -930,4 +931,17 @@ struct SourceRefreshResult {
 extension Notification.Name {
     /// 后台派生源刷新完成（UI 收到后重新读数据库）
     static let zfloSourceDidUpdate = Notification.Name("zfloSourceDidUpdate")
+}
+
+extension NotificationCenter {
+    /// 统一在主线程投递源更新通知：避免非 @MainActor 上下文收到通知后裸 Task {} 跑在后台线程并修改 @State
+    static func postSourceDidUpdate() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .zfloSourceDidUpdate, object: nil)
+            }
+        }
+    }
 }

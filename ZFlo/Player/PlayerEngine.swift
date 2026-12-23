@@ -30,6 +30,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var bufferWatchdog: Timer?
 
     private var hasStartedPlaying = false
+    /// 用户显式暂停标记：屏蔽 pause() 调用前已派发的迟到 .playing 回调，防止 UI 被回写成播放中
+    private var userPaused = false
     /// 新媒体正在打开：期间忽略上一路媒体迟到的 stopped/paused/ended 事件
     private var isStarting = false
     private var pendingStart: Double = 0
@@ -101,6 +103,7 @@ final class PlayerEngine: NSObject, ObservableObject {
               referer: String? = nil,
               userAgent: String? = nil) {
         isStarting = true
+        userPaused = false
         mediaPlayer.stop()
         invalidateWatchdog()
         cancelSnapshot()
@@ -173,48 +176,79 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     func togglePlayPause() {
+        // 确保所有 VLC 状态操作都在主线程
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.togglePlayPause() }
+            return
+        }
         if isEnded || mediaPlayer.state == .ended {
             replay()
             return
         }
-        // 打开/缓冲中 mediaPlayer.isPlaying 还是 false：此时点暂停应该是中止加载，
-        // 不能再调 mediaPlayer.play()（否则看起来点了没反应）
-        if isBuffering || isStarting || mediaPlayer.isPlaying || mediaPlayer.willPlay {
-            mediaPlayer.pause()
-            isPlaying = false
-            isBuffering = false
-            isStarting = false
-            invalidateWatchdog()
+        // 判断「当前确实在播放」：绝不能包含 willPlay —— VLC 暂停后底层会话仍在，
+        // willPlay 可能为 true，若把 willPlay 算进暂停分支，点播放就会再次执行 pause，永远恢复不了。
+        // 判断「用户视角是否在播放/加载中」：用 !userPaused + isPlaying/willPlay/isBuffering/isStarting。
+        // 注意不要用 willPlay 单独判断暂停恢复——必须配合 !userPaused，保证暂停后 userPaused=true 时必走 resume()。
+        let currentlyPlaying = !userPaused && (
+            isPlaying || mediaPlayer.isPlaying || mediaPlayer.willPlay || isBuffering || isStarting
+        )
+        if currentlyPlaying {
+            pause()
         } else {
-            mediaPlayer.play()
+            resume()
         }
     }
 
     func pause() {
-        mediaPlayer.pause()
-        if isBuffering {
-            isBuffering = false
-            isPlaying = false
-            isStarting = false
-            invalidateWatchdog()
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.pause() }
+            return
         }
+        invalidateWatchdog()
+        isStarting = false
+        isBuffering = false
+        isPlaying = false
+        isEnded = false
+        userPaused = true
+        // VLCMediaPlayer.pause() 底层是 libvlc_media_player_set_pause(mp, 1)，本身就是幂等的强制暂停
+        mediaPlayer.pause()
     }
 
     func resume() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.resume() }
+            return
+        }
+        userPaused = false
         if isEnded || mediaPlayer.state == .ended {
             replay()
-        } else {
-            mediaPlayer.play()
+            return
         }
+        invalidateWatchdog()
+        // 若播放器已处于 stopped 状态，libvlc play 会重新拉起输入线程从头开始，
+        // 记录当前位置交给 pendingStart 在 .playing 到达时自动 seek 回原进度。
+        let stoppedAt = currentTime
+        let wasStopped = mediaPlayer.state == .stopped
+        mediaPlayer.play()
+        if wasStopped, stoppedAt > 1 {
+            pendingStart = stoppedAt
+        }
+        isEnded = false
+        isBuffering = true
+        // 乐观更新播放图标（配合 resumeWatchdog 超时对账，避免永远停在假播放态）
+        isPlaying = true
+        scheduleResumeWatchdog()
     }
 
     /// 播完后重播
     func replay() {
         pendingSeek = nil
         isEnded = false
+        userPaused = false
         setCurrentTime(0)
         mediaPlayer.time = makeVLCTime(0)
         mediaPlayer.play()
+        isPlaying = true
     }
 
     func seek(to seconds: Double) {
@@ -457,9 +491,29 @@ final class PlayerEngine: NSObject, ObservableObject {
         isBuffering = false
     }
 
+    private var resumeWatchdog: Timer?
+
+    private func scheduleResumeWatchdog() {
+        resumeWatchdog?.invalidate()
+        let t = Timer(timeInterval: 8, repeats: false) { [weak self] _ in
+            guard let self, !self.userPaused else { return }
+            if !self.mediaPlayer.isPlaying {
+                self.isPlaying = false
+                if self.isBuffering, self.errorMessage == nil {
+                    self.errorMessage = "恢复播放超时：源站响应缓慢或流已断开，请点重试"
+                    self.isBuffering = false
+                }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        resumeWatchdog = t
+    }
+
     private func invalidateWatchdog() {
         bufferWatchdog?.invalidate()
         bufferWatchdog = nil
+        resumeWatchdog?.invalidate()
+        resumeWatchdog = nil
     }
 
     // MARK: - 时间刷新与进度保存
@@ -468,7 +522,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         guard mediaPlayer.media != nil else { return }
         refreshTime()
 
-        if mediaPlayer.isPlaying {
+        if mediaPlayer.isPlaying, !userPaused {
             if !isPlaying { isPlaying = true }
             if isBuffering { isBuffering = false }
             hasStartedPlaying = true
@@ -478,6 +532,12 @@ final class PlayerEngine: NSObject, ObservableObject {
                 pendingStart = 0
                 seek(to: target)
             }
+        } else if userPaused && mediaPlayer.isPlaying {
+            // 用户刚点了暂停，VLC 底层还在播放：再补一次强制暂停确保画面真正停住
+            mediaPlayer.pause()
+        } else if !userPaused, !mediaPlayer.isPlaying, mediaPlayer.state == .paused {
+            // 用户想播但底层确实处于 paused（resume 未被处理）：立即对账回暂停 UI，不卡假播放图标
+            isPlaying = false
         }
 
         // fill 模式在视频尺寸就绪后补一次裁剪计算
@@ -618,11 +678,22 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
     }
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.mediaPlayerStateChanged(aNotification) }
+            return
+        }
         let state = mediaPlayer.state
         switch state {
         case .buffering, .opening:
-            if !hasStartedPlaying { isBuffering = true }
+            guard !userPaused else { return }
+            isBuffering = true
         case .playing:
+            // 若是 pause() 前已排队的迟到 .playing 回调，且底层仍在播放，强制再暂停并忽略它
+            if userPaused {
+                if mediaPlayer.isPlaying { mediaPlayer.pause() }
+                isPlaying = false
+                return
+            }
             isBuffering = false
             isPlaying = true
             isEnded = false
@@ -640,19 +711,14 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
                 seek(to: target)
             }
         case .paused:
-            // 用户主动暂停时必须立即同步 UI，不能被 isStarting 吞掉
-            if !isStarting || isBuffering == false {
-                isPlaying = false
-                isBuffering = false
-            }
-            if isBuffering {
-                isBuffering = false
-                isPlaying = false
-            }
-        case .stopped:
+            // userPaused 只由用户主动 pause() 写入：resume() 后迟到的旧 .paused 绝不反写 userPaused，
+            // 否则快速连点「暂停→播放」会被迟到的 .paused 再次拉回暂停！
             isPlaying = false
             isBuffering = false
-            isStarting = false
+        case .stopped:
+            if isStarting || (!userPaused && isPlaying && mediaPlayer.willPlay) { break }
+            isPlaying = false
+            isBuffering = false
             pendingSeek = nil
         case .ended:
             isPlaying = false

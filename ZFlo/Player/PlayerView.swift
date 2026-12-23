@@ -32,6 +32,9 @@ struct PlayerView: View {
     @State private var speedMenuOpen = false
     @State private var showingTools = false
     @State private var scrubbing = false
+    /// 长按临时 2 倍速前的状态：松手后恢复原倍速与播放/暂停状态
+    @State private var longPressSavedRate: Float? = nil
+    @State private var longPressWasPlaying = false
 
     private enum DragAxis { case horizontal, vertical }
     private let speedRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
@@ -44,13 +47,15 @@ struct PlayerView: View {
                 .ignoresSafeArea()
 
             // UIKit 手势层：盖在视频上、控制层下方；触摸落在按钮(UIControl)上时直接放行
-            // UIKit 手势层：盖在视频上、控制层下方；触摸落在按钮(UIControl)上时直接放行
             PlayerGestureOverlay(
                 onSingleTap: {
                     toggleControls()
                 },
                 onDoubleTap: { location in
                     handleDoubleTap(at: location)
+                },
+                onLongPressChange: { pressing in
+                    handleLongPressSpeed(pressing)
                 },
                 onPanBegin: { location in
                     handlePanBegin(at: location)
@@ -152,6 +157,7 @@ struct PlayerView: View {
                 .preferredColorScheme(.dark)
         }
         .onDisappear {
+            restoreLongPressIfNeeded()
             cancelAutoHide()
             cancelHUD()
             // 窗口隐藏（收起 mini）也会触发 onDisappear：只在真正关闭会话时还原亮度和熄屏
@@ -271,12 +277,8 @@ struct PlayerView: View {
                 // 播放 / 暂停：使用 prominent 玻璃突出主按钮
                 Button {
                     presentation.toggle()
-                    if presentation.isPlaying {
-                        scheduleAutoHide()
-                    } else {
-                        cancelAutoHide()
-                        withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
-                    }
+                    // 播放状态变化由 .onChange(of: presentation.isPlaying) 统一处理显隐
+                    if presentation.engine.isPlaying { scheduleAutoHide() } else { cancelAutoHide() }
                 } label: {
                     Image(systemName: playIcon)
                         .font(.system(size: 22, weight: .bold))
@@ -476,7 +478,42 @@ struct PlayerView: View {
         }
     }
 
+    /// 长按画面：临时 2 倍速；松手恢复原倍速与播放状态（带 HUD 提示）
+    private func handleLongPressSpeed(_ pressing: Bool) {
+        if pressing {
+            guard longPressSavedRate == nil else { return }
+            longPressSavedRate = presentation.engine.playbackRate
+            longPressWasPlaying = presentation.engine.isPlaying
+            speedMenuOpen = false
+            presentation.setRate(2.0)
+            if !longPressWasPlaying {
+                presentation.engine.resume()
+            }
+            cancelAutoHide()
+            showHUD(icon: "forward.fill", text: "2x 倍速播放中", duration: 120)
+        } else if let saved = longPressSavedRate {
+            longPressSavedRate = nil
+            presentation.setRate(saved)
+            if !longPressWasPlaying {
+                presentation.engine.pause()
+            }
+            cancelHUD()
+            scheduleAutoHide()
+        }
+    }
+
+    private func restoreLongPressIfNeeded() {
+        guard let saved = longPressSavedRate else { return }
+        longPressSavedRate = nil
+        presentation.setRate(saved)
+        if !longPressWasPlaying {
+            presentation.engine.pause()
+        }
+    }
+
     private func handlePanBegin(at location: CGPoint) {
+        // 若长按正在进行中，忽略横滑 seek 开始
+        if longPressSavedRate != nil { return }
         dragAxis = nil
         speedMenuOpen = false
         cancelAutoHide()
@@ -595,6 +632,7 @@ struct PlayerView: View {
     }
 
     private func minimizePlayer() {
+        restoreLongPressIfNeeded()
         cancelAutoHide()
         cancelHUD()
         if let onMinimize {
@@ -606,6 +644,7 @@ struct PlayerView: View {
     }
 
     private func closePlayer() {
+        restoreLongPressIfNeeded()
         cancelAutoHide()
         cancelHUD()
         if let onClose {
@@ -629,6 +668,7 @@ struct PlayerHUD: Equatable {
 final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
     var onSingleTap: (() -> Void)?
     var onDoubleTap: ((CGPoint) -> Void)?
+    var onLongPressChange: ((Bool) -> Void)?
     var onPanBegin: ((CGPoint) -> Void)?
     var onPanChange: ((CGSize, CGPoint) -> Void)?
     var onPanEnd: (() -> Void)?
@@ -643,6 +683,16 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
     private lazy var doubleTap: UITapGestureRecognizer = {
         let g = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         g.numberOfTapsRequired = 2
+        g.delegate = self
+        return g
+    }()
+
+    private lazy var longPress: UILongPressGestureRecognizer = {
+        let g = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        g.minimumPressDuration = 0.35
+        g.allowableMovement = 12
+        g.numberOfTouchesRequired = 1
+        g.cancelsTouchesInView = true
         g.delegate = self
         return g
     }()
@@ -663,6 +713,7 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
         // pan 绝不能 require(toFail: doubleTap)：否则横滑必须等手指抬起才触发，seek 失效
         addGestureRecognizer(singleTap)
         addGestureRecognizer(doubleTap)
+        addGestureRecognizer(longPress)
         addGestureRecognizer(pan)
     }
 
@@ -676,11 +727,30 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
         onDoubleTap?(g.location(in: self))
     }
 
+    @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
+        switch g.state {
+        case .began:
+            // 取消可能已开始的 pan / 待触发的 tap，防止松手时误触发暂停切换或误 seek
+            singleTap.isEnabled = false; singleTap.isEnabled = true
+            doubleTap.isEnabled = false; doubleTap.isEnabled = true
+            pan.isEnabled = false; pan.isEnabled = true
+            onPanEnd?()
+            onLongPressChange?(true)
+        case .ended, .cancelled, .failed:
+            onLongPressChange?(false)
+        default:
+            break
+        }
+    }
+
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
         switch g.state {
         case .began:
+            // 长按期间不响应滑动手势
+            if longPress.state == .began || longPress.state == .changed { return }
             onPanBegin?(g.location(in: self))
         case .changed:
+            guard longPress.state != .began && longPress.state != .changed else { return }
             let t = g.translation(in: self)
             onPanChange?(CGSize(width: t.x, height: t.y), g.location(in: self))
         case .ended, .cancelled, .failed:
@@ -703,6 +773,17 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         return true
+    }
+
+    /// 长按与 pan 可同时识别（长按触发时会立即取消 pan），tap 与长按互斥交给手势状态管理
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        let pair = [gestureRecognizer, otherGestureRecognizer]
+        if pair.contains(where: { $0 is UILongPressGestureRecognizer }) &&
+            pair.contains(where: { $0 is UIPanGestureRecognizer }) {
+            return true
+        }
+        return false
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -732,6 +813,7 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
 struct PlayerGestureOverlay: UIViewRepresentable {
     var onSingleTap: () -> Void
     var onDoubleTap: (CGPoint) -> Void
+    var onLongPressChange: ((Bool) -> Void)? = nil
     var onPanBegin: (CGPoint) -> Void
     var onPanChange: (CGSize, CGPoint) -> Void
     var onPanEnd: () -> Void
@@ -752,6 +834,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     private func update(_ v: PlayerGestureUIView) {
         v.onSingleTap = onSingleTap
         v.onDoubleTap = onDoubleTap
+        v.onLongPressChange = onLongPressChange
         v.onPanBegin = onPanBegin
         v.onPanChange = onPanChange
         v.onPanEnd = onPanEnd

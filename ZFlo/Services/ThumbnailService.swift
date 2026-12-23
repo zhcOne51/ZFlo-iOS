@@ -9,8 +9,16 @@ import CryptoKit
 final class ThumbnailService {
     static let shared = ThumbnailService()
 
-    private var pending: [(video: VideoFile, completion: (URL?) -> Void)] = []
+    private struct PendingJob {
+        let id: String
+        let video: VideoFile
+        var completions: [(URL?) -> Void]
+    }
+
+    private var pending: [PendingJob] = []
+    private var pendingIndex: [String: Int] = [:]
     private var isRunning = false
+    private let stateLock = NSLock()
     private let queue = DispatchQueue(label: "zflo.thumbnail", qos: .userInitiated)
 
     private init() {}
@@ -34,21 +42,42 @@ final class ThumbnailService {
     }
 
     private func enqueue(_ video: VideoFile, completion: @escaping (URL?) -> Void) {
-        pending.append((video, completion))
+        stateLock.lock()
+        if let idx = pendingIndex[video.id], idx < pending.count {
+            // 同一视频已在排队：合并回调，避免滚动时队列无限膨胀、反复失败重试卡主线程
+            pending[idx].completions.append(completion)
+            stateLock.unlock()
+            return
+        }
+        pendingIndex[video.id] = pending.count
+        pending.append(PendingJob(id: video.id, video: video, completions: [completion]))
+        stateLock.unlock()
         pump()
     }
 
     private func pump() {
-        guard !isRunning, !pending.isEmpty else { return }
+        stateLock.lock()
+        guard !isRunning, !pending.isEmpty else {
+            stateLock.unlock()
+            return
+        }
         let job = pending.removeFirst()
+        // 重建索引（队列长度有界，开销可忽略）
+        for i in pending.indices { pendingIndex[pending[i].id] = i }
+        pendingIndex[job.id] = nil
         isRunning = true
+        stateLock.unlock()
+
         let video = job.video
         queue.async {
             let url = self.generateSync(video: video)
+            // 立即在后台队列推进下一张截帧，绝不等主线程空闲再启动下一张
+            self.stateLock.lock()
+            self.isRunning = false
+            self.stateLock.unlock()
+            self.pump()
             DispatchQueue.main.async {
-                job.completion(url)
-                self.isRunning = false
-                self.pump()
+                for cb in job.completions { cb(url) }
             }
         }
     }

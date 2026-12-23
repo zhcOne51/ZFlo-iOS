@@ -1,12 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// 搜索页：独立全屏界面（不是 sheet）。
-/// 搜索 = 本地库 + 所有启用源的在线搜索（wd 参数），边到边追加。
+/// 搜索页：常驻挂载在 RootView 主内容区（底栏上方），不是 sheet，也不套内层 NavigationStack。
+/// 顶栏为单层自绘：左侧白色玻璃 < 退出圆钮 + 紧邻右侧「搜索」标题；下方紧贴搜索输入框。
 /// 从搜索结果点视频播放时本页保持挂载；退出播放器后回到原来的搜索词、结果与滚动位置。
 struct SearchView: View {
     @EnvironmentObject var appState: AppState
-    /// 返回动作：搜索作为右下角独立 Tab 呈现时，由 SearchPageView 注入切回上一个 Tab
+    /// 返回动作：由 RootView 注入切回上一个 Tab；未注入时切回 appState.previousTab
     var onBack: (() -> Void)? = nil
 
     @State private var query = ""
@@ -28,6 +28,7 @@ struct SearchView: View {
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var currentScrollY: CGFloat = 0
     @State private var savedScrollY: CGFloat?
+    @FocusState private var searchFocused: Bool
 
     enum SearchMode: String, CaseIterable {
         case all = "全部"
@@ -49,8 +50,11 @@ struct SearchView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            topBar
+            searchFieldBar
+
+            Group {
                 if submitted {
                     resultsPane
                 } else {
@@ -58,32 +62,17 @@ struct SearchView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.background)
-            .navigationTitle("搜索")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query,
-                        placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "搜索本地视频与所有片源…")
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .onSubmit(of: .search) { runSearch() }
-            .onChange(of: query) { _, _ in onQueryChange() }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        closeSearch()
-                    } label: {
-                        Label("返回", systemImage: "chevron.left")
-                    }
-                }
-            }
         }
         .background(Color.background)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            searchFocused = false
+        }
         .onAppear {
             history = Database.shared.searchHistory()
         }
         .onDisappear {
-            // 被独立播放器窗口盖住时不会销毁本视图；真正离开搜索 Tab 时停止任务
+            // 被独立播放器窗口盖住时不会销毁本视图；真正离开搜索页时停止任务
             if appState.currentTab != .search {
                 suggestTask?.cancel()
                 searchTask?.cancel()
@@ -94,10 +83,17 @@ struct SearchView: View {
             if tab != .search {
                 savedScrollY = currentScrollY
                 suggestTask?.cancel()
-            } else if let y = savedScrollY {
-                savedScrollY = nil
-                DispatchQueue.main.async {
-                    scrollPosition.scrollTo(y: y)
+                searchTask?.cancel()
+                searchSeq += 1
+                onlineLoading = false
+                dismissKeyboard()
+            } else {
+                history = Database.shared.searchHistory()
+                if let y = savedScrollY {
+                    savedScrollY = nil
+                    DispatchQueue.main.async {
+                        scrollPosition.scrollTo(y: y)
+                    }
                 }
             }
         }
@@ -117,15 +113,94 @@ struct SearchView: View {
             scrollPosition.scrollTo(edge: .top)
             currentScrollY = 0
         }
+        .onChange(of: query) { _, _ in onQueryChange() }
+        .onReceive(NotificationCenter.default.publisher(for: .zfloFocusSearchInput)) { _ in
+            searchFocused = true
+        }
         .sheet(item: $pickerVideo) { video in
             SourcePickerSheet(video: video) { picked in
                 pickerVideo = nil
-                // 播放器走独立窗口，不再与 sheet 的 fullScreenCover 撞车；这里只是避免一闪而过
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     play(picked)
                 }
             }
         }
+    }
+
+    // MARK: - 顶栏（单层：退出按钮 + 右侧紧邻「搜索」标题，上下居中严格对齐）
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                closeSearch()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出搜索")
+
+            Text("搜索")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.textPrimary)
+
+            Spacer()
+        }
+        .frame(height: 44)
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
+    /// 自绘搜索输入框：不再使用 .searchable 导航栏抽屉，避免系统再生成一排导航栏/返回按钮
+    private var searchFieldBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.textSecondary)
+                TextField("搜索本地视频与所有片源…", text: $query)
+                    .font(.system(size: 15))
+                    .foregroundColor(.textPrimary)
+                    .focused($searchFocused)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .onSubmit { runSearch() }
+
+                if !query.isEmpty {
+                    Button {
+                        clearQuery()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索词")
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .glassEffect(.regular, in: .capsule)
+
+            if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                EmptyView()
+            } else {
+                Button("搜索") {
+                    runSearch()
+                }
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(.accent)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
     }
 
     // MARK: - 面板层（历史 / 建议）
@@ -240,7 +315,6 @@ struct SearchView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
-            // 计数行（对齐 .vh-sources-meta：共 N 条 + 片源搜索中…）
             HStack(spacing: 8) {
                 Text("共 \(results.count) 条")
                     .font(.system(size: 12))
@@ -282,6 +356,7 @@ struct SearchView: View {
                             highlight: query
                         )
                     }
+                    .scrollDismissesKeyboard(.immediately)
                     .scrollPosition($scrollPosition)
                     .onScrollGeometryChange(for: CGFloat.self) { geometry in
                         geometry.contentOffset.y + geometry.contentInsets.top
@@ -296,7 +371,6 @@ struct SearchView: View {
     private func recomputeResults() {
         switch viewMode {
         case .all:
-            // 本地 + 跨源去重后的片源（本地已加载的源结果也参与合并）
             let localSources = localResults.filter(\.isSource)
             let merged = SourceDedupe.dedupe(localSources + onlineResults)
             results = localResults.filter { !$0.isSource } + merged
@@ -314,7 +388,6 @@ struct SearchView: View {
             suppressQueryChange = false
             return
         }
-        // 已提交结果后用户手动改词：回到建议面板
         if submitted {
             submitted = false
             searchTask?.cancel()
@@ -341,8 +414,7 @@ struct SearchView: View {
         }
     }
 
-    /// 在后台线程做本地搜索/建议，避免大媒体库输入时阻塞主线程
-    private static func makeSuggestions(_ q: String) -> [SuggestItem] {
+    private nonisolated static func makeSuggestions(_ q: String) -> [SuggestItem] {
         var items: [SuggestItem] = []
         var seen = Set<String>()
         let videos = Database.shared.allVideos()
@@ -366,7 +438,6 @@ struct SearchView: View {
         return Array(items.prefix(12))
     }
 
-    /// 点历史 / 建议：程序化改词并立即搜索，不能被 onChange 里的重置逻辑取消
     private func submitQuery(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -399,7 +470,7 @@ struct SearchView: View {
         onlineLoading = !sources.isEmpty
 
         searchTask = Task {
-            // 1) 本地库（含已加载的源视频）立即出结果（放后台线程，避免大库卡输入）
+            // 1) 本地库在后台线程查询与拼音匹配，避免主线程被全表拼音扫描卡住
             let found = await Task.detached(priority: .userInitiated) {
                 let videos = Database.shared.allVideos()
                 let tags = Database.shared.allTags()
@@ -429,7 +500,6 @@ struct SearchView: View {
                     if Task.isCancelled { break }
                     await MainActor.run {
                         guard seq == searchSeq else { return }
-                        // 本地已加载的源条目和在线结果 id 相同：合并去重，避免重复卡片
                         var seen = Set(localResults.map(\.id))
                         for item in onlineResults { seen.insert(item.id) }
                         let fresh = entries.filter { seen.insert($0.id).inserted }
@@ -466,7 +536,6 @@ struct SearchView: View {
     }
 
     private func handlePlay(_ video: VideoFile) {
-        // 跨源合并卡：先选线路，与片源页一致
         if let variants = video.variants, variants.count > 1 {
             pickerVideo = video
             return
@@ -478,14 +547,12 @@ struct SearchView: View {
         savedScrollY = currentScrollY
         dismissKeyboard()
 
-        // 队列用整个媒体库 + 本次在线搜索结果，保证自动连播能跨集
         var candidates = Database.shared.allVideos()
         var seen = Set(candidates.map(\.id))
         for item in localResults + onlineResults where seen.insert(item.id).inserted {
             candidates.append(item)
         }
         let queue = VideoLibraryService.shared.queueFor(video: video, in: candidates)
-        // 注意：不关闭搜索页，也不 dismiss —— 搜索页留在全屏播放器下面
         appState.play(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 
@@ -497,12 +564,12 @@ struct SearchView: View {
         if let onBack {
             onBack()
         } else {
-            let prev = appState.previousTab
-            appState.currentTab = (prev != .search ? prev : .library)
+            appState.closeSearch()
         }
     }
 
     private func dismissKeyboard() {
+        searchFocused = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 

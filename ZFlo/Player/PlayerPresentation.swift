@@ -283,15 +283,22 @@ final class PlayerPresentation: ObservableObject, Identifiable {
         guard seconds >= StatsService.minWatchSeconds else { return }
         let item = queue[queueIndex]
         let key = item.isSource ? (item.networkUrl ?? item.path) : item.path
-        StatsService.shared.record(videoKey: key, name: item.name, watchSeconds: seconds)
+        Task.detached(priority: .utility) {
+            StatsService.shared.record(videoKey: key, name: item.name, watchSeconds: seconds)
+        }
     }
 
+    private let progressSaveLock = NSLock()
+    private var isSavingProgress = false
+    private var pendingSaveItem: (pos: PlayPosition, isSource: Bool, path: String, storedPosition: Double, duration: Double)?
+
     func saveProgress(time: Double, duration: Double) {
+        updateNowPlaying()
         let item = queue[queueIndex]
         let key = item.isSource ? (item.networkUrl ?? item.path) : item.path
         // 最后 10 秒不写续播点：否则下次打开会从结尾开始
         let storedPosition = (duration > 0 && time >= duration - 10) ? 0 : time
-        Database.shared.upsertPosition(PlayPosition(
+        let pos = PlayPosition(
             videoKey: key,
             name: item.name,
             position: storedPosition,
@@ -301,15 +308,51 @@ final class PlayerPresentation: ObservableObject, Identifiable {
             networkUrl: item.isSource ? (item.networkUrl ?? item.path) : nil,
             referer: item.referer,
             thumbnail: item.thumbnail
-        ))
-        // 更新视频表
-        if var dbVideo = Database.shared.video(path: item.path) {
-            dbVideo.lastPosition = storedPosition
-            dbVideo.lastPlayed = Date().timeIntervalSince1970
-            if duration > 0 { dbVideo.duration = duration }
-            Database.shared.upsertVideo(dbVideo)
+        )
+        let snapshot = (pos: pos, isSource: item.isSource, path: item.path, storedPosition: storedPosition, duration: duration)
+        // 同步辅助方法内用锁（避免在 async 上下文直接调 NSLock 触发并发诊断）：
+        // 后台同时最多一个写任务，期间只保留最新快照，写完后如有更新快照再补写一次，绝不丢最后一次进度。
+        if beginSaveOrEnqueue(snapshot) {
+            startProgressSaveWorker(initial: snapshot)
         }
-        updateNowPlaying()
+    }
+
+    private func beginSaveOrEnqueue(_ snapshot: (pos: PlayPosition, isSource: Bool, path: String, storedPosition: Double, duration: Double)) -> Bool {
+        progressSaveLock.lock()
+        defer { progressSaveLock.unlock() }
+        if isSavingProgress {
+            pendingSaveItem = snapshot
+            return false
+        }
+        isSavingProgress = true
+        return true
+    }
+
+    private func dequeuePendingSnapshot() -> (pos: PlayPosition, isSource: Bool, path: String, storedPosition: Double, duration: Double)? {
+        progressSaveLock.lock()
+        defer { progressSaveLock.unlock() }
+        if let next = pendingSaveItem {
+            pendingSaveItem = nil
+            return next
+        }
+        isSavingProgress = false
+        return nil
+    }
+
+    private func startProgressSaveWorker(initial: (pos: PlayPosition, isSource: Bool, path: String, storedPosition: Double, duration: Double)) {
+        Task.detached(priority: .utility) { [weak self] in
+            var current: (pos: PlayPosition, isSource: Bool, path: String, storedPosition: Double, duration: Double)? = initial
+            while let item = current {
+                Database.shared.upsertPosition(item.pos)
+                if !item.isSource, var dbVideo = Database.shared.video(path: item.path) {
+                    dbVideo.lastPosition = item.storedPosition
+                    dbVideo.lastPlayed = Date().timeIntervalSince1970
+                    if item.duration > 0 { dbVideo.duration = item.duration }
+                    Database.shared.upsertVideo(dbVideo)
+                }
+                current = self?.dequeuePendingSnapshot()
+            }
+        }
     }
 
     func updateNowPlaying() {

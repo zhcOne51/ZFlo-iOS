@@ -45,33 +45,33 @@ final class NowPlayingBridge {
         commandsRegistered = true
         commandCenter.playCommand.addTarget { [weak self] _ in
             guard let engine = self?.engine else { return .noSuchContent }
-            engine.resume()
+            DispatchQueue.main.async { engine.resume() }
             return .success
         }
         commandCenter.pauseCommand.addTarget { [weak self] _ in
             guard let engine = self?.engine else { return .noSuchContent }
-            engine.pause()
+            DispatchQueue.main.async { engine.pause() }
             return .success
         }
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let engine = self?.engine else { return .noSuchContent }
-            engine.togglePlayPause()
+            DispatchQueue.main.async { engine.togglePlayPause() }
             return .success
         }
         commandCenter.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let e = event as? MPChangePlaybackPositionCommandEvent,
                   let engine = self?.engine else { return .commandFailed }
-            engine.seek(to: e.positionTime)
+            DispatchQueue.main.async { engine.seek(to: e.positionTime) }
             return .success
         }
         commandCenter.nextTrackCommand.addTarget { [weak self] _ in
             guard let handler = self?.onNext else { return .commandFailed }
-            handler()
+            DispatchQueue.main.async { handler() }
             return .success
         }
         commandCenter.previousTrackCommand.addTarget { [weak self] _ in
             guard let handler = self?.onPrevious else { return .commandFailed }
-            handler()
+            DispatchQueue.main.async { handler() }
             return .success
         }
     }

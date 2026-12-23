@@ -38,7 +38,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    @Published var currentTab: AppTab = .library
+    @Published var currentTab: AppTab = .library {
+        didSet {
+            if currentTab != .search, oldValue != .search, currentTab != .stats {
+                previousTab = currentTab
+            }
+        }
+    }
     /// 当前播放会话；收起全屏后仍保留，供底部 mini 播放条使用
     @Published var player: PlayerPresentation?
     /// 全屏播放器窗口当前是否可见（由 PlayerWindowController 回调驱动，不会被卡死）
@@ -111,8 +117,15 @@ final class AppState: ObservableObject {
     }
 
     func openSearch() {
-        if currentTab != .search { previousTab = currentTab }
-        currentTab = .search
+        if currentTab != .search {
+            previousTab = currentTab
+            currentTab = .search
+        }
+    }
+
+    func closeSearch() {
+        let target = previousTab
+        currentTab = (target == .search) ? .library : target
     }
 }
 

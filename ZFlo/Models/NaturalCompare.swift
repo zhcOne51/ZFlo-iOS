@@ -13,8 +13,9 @@ enum NaturalCompare {
     ]
     static let chineseNumChars: Set<Character> = Set("零一二三四五六七八九十百千万〇壹贰叁肆伍陆柒捌玖拾")
 
-    static var tokenCache: [String: [AnyHashable]] = [:]
+    private static var tokenCache: [String: [AnyHashable]] = [:]
     static let cacheLimit = 20000
+    private static let tokenCacheLock = NSLock()
 
     /// 解析纯中文数字串（"三百二十一" → 321）
     static func parseChineseNumber(_ str: String) -> Int? {
@@ -40,7 +41,12 @@ enum NaturalCompare {
 
     /// 三类分段：中文数字段 / 数字段 / 其他段（对齐 TS 的正则 TOKEN_PATTERN）
     static func tokenize(_ input: String) -> [AnyHashable] {
-        if let cached = tokenCache[input] { return cached }
+        tokenCacheLock.lock()
+        if let cached = tokenCache[input] {
+            tokenCacheLock.unlock()
+            return cached
+        }
+        tokenCacheLock.unlock()
         var tokens: [AnyHashable] = []
         var acc = ""
         var accIsChinese: Bool?
@@ -86,8 +92,10 @@ enum NaturalCompare {
         }
         flush()
 
+        tokenCacheLock.lock()
         if tokenCache.count >= cacheLimit { tokenCache.removeAll() }
         tokenCache[input] = tokens
+        tokenCacheLock.unlock()
         return tokens
     }
 

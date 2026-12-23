@@ -354,10 +354,11 @@ struct LibraryView: View {
         Task.detached(priority: .userInitiated) {
             VideoLibraryService.shared.syncLibrary()
             let all = Database.shared.allVideos()
+            let recent = LibraryView.computeRecentVideos(from: all)
             let folders = FileSystem.loadFolders()
             DispatchQueue.main.async {
                 self.videos = all
-                self.recentVideos = self.loadRecentVideos(from: all)
+                self.recentVideos = recent
                 self.folderRoots = folders
                 self.loading = false
                 // 有本地视频但没有播放记录时，默认展示「全部」，避免首屏一直停在空的「最近」
@@ -370,23 +371,65 @@ struct LibraryView: View {
     }
 
     private func refreshVideosOnly() {
-        let all = Database.shared.allVideos()
-        videos = all
-        recentVideos = loadRecentVideos(from: all)
+        // 后台读全表与最近播放记录（allPositions），避免播放器关闭/源更新时主线程查库卡顿
+        Task.detached(priority: .userInitiated) {
+            let all = Database.shared.allVideos()
+            let recent = LibraryView.computeRecentVideos(from: all)
+            await MainActor.run {
+                self.videos = all
+                self.recentVideos = recent
+            }
+        }
+    }
+
+    private nonisolated static func computeRecentVideos(from all: [VideoFile]) -> [VideoFile] {
+        var localByPath: [String: VideoFile] = [:]
+        var sourceByURL: [String: VideoFile] = [:]
+        for v in all {
+            if v.isSource {
+                if let url = v.networkUrl, sourceByURL[url] == nil { sourceByURL[url] = v }
+            } else if localByPath[v.path] == nil {
+                localByPath[v.path] = v
+            }
+        }
+        let positions = Database.shared.allPositions().filter { $0.position > 10 }
+        return positions
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(50)
+            .compactMap { pos -> VideoFile? in
+                if pos.isSource, let url = pos.networkUrl {
+                    if let found = sourceByURL[url] { return found }
+                    return VideoFile(
+                        id: pos.videoKey,
+                        name: pos.name,
+                        path: pos.videoKey,
+                        size: 0,
+                        extension: "",
+                        folderPath: "在线播放",
+                        thumbnail: pos.thumbnail,
+                        sourceId: "online",
+                        sourceName: "在线搜索",
+                        sourceType: "vod",
+                        networkUrl: url,
+                        referer: pos.referer,
+                        createdAt: pos.updatedAt,
+                        lastPosition: pos.position,
+                        duration: pos.duration
+                    )
+                }
+                return localByPath[pos.networkUrl ?? pos.videoKey]
+            }
     }
 
     private func refreshLibrary() async {
-        await withCheckedContinuation { continuation in
-            Task.detached(priority: .userInitiated) {
-                VideoLibraryService.shared.syncLibrary()
-                let all = Database.shared.allVideos()
-                DispatchQueue.main.async {
-                    self.videos = all
-                    self.recentVideos = self.loadRecentVideos(from: all)
-                    continuation.resume()
-                }
-            }
-        }
+        let (all, recent) = await Task.detached(priority: .userInitiated) {
+            VideoLibraryService.shared.syncLibrary()
+            let all = Database.shared.allVideos()
+            let recent = LibraryView.computeRecentVideos(from: all)
+            return (all, recent)
+        }.value
+        videos = all
+        recentVideos = recent
     }
 
     private func play(_ video: VideoFile) {
@@ -408,16 +451,32 @@ struct LibraryView: View {
                         failed += 1
                     }
                 }
+                let importedSnapshot = imported
+                let failedCount = failed
+                // 导入后的视频入库与媒体信息探测都在后台执行，主线程只负责提示与刷新状态
+                for item in importedSnapshot {
+                    Database.shared.upsertVideo(Self.makeImportedVideo(url: item.url, name: item.name))
+                }
                 await MainActor.run {
-                    for item in imported {
-                        importFiles(url: item.url, name: item.name)
+                    if failedCount > 0 {
+                        errorText = "\(failedCount) 个文件复制失败"
                     }
-                    if failed > 0 {
-                        errorText = "\(failed) 个文件复制失败"
-                    }
-                    // 导入文件自动切到「全部」，否则停在「最近」用户看不到刚导入的视频
-                    if !imported.isEmpty { segment = .all }
+                    if !importedSnapshot.isEmpty { segment = .all }
                     reload()
+                }
+                for item in importedSnapshot {
+                    if let info = await MediaInfoService.shared.probe(url: item.url),
+                       var updated = Database.shared.video(path: item.url.path) {
+                        updated.duration = info.duration
+                        updated.width = info.width
+                        updated.height = info.height
+                        updated.codec = info.codec
+                        updated.bitrate = info.bitrate
+                        Database.shared.upsertVideo(updated)
+                    }
+                }
+                await MainActor.run {
+                    if !importedSnapshot.isEmpty { refreshVideosOnly() }
                 }
             }
         case .failure(let error):
@@ -438,9 +497,10 @@ struct LibraryView: View {
                         if count == 0 { failedNames.append(url.lastPathComponent) }
                     }
                 }
+                let failedSnapshot = failedNames
                 await MainActor.run {
-                    if !failedNames.isEmpty {
-                        errorText = "无法读取文件夹：\(failedNames.joined(separator: "、"))"
+                    if !failedSnapshot.isEmpty {
+                        errorText = "无法读取文件夹：\(failedSnapshot.joined(separator: "、"))"
                     }
                     segment = .folders
                     reload()
@@ -451,9 +511,9 @@ struct LibraryView: View {
         }
     }
 
-    private func importFiles(url: URL, name: String) {
+    private nonisolated static func makeImportedVideo(url: URL, name: String) -> VideoFile {
         let folderPath = url.deletingLastPathComponent().path
-        let video = VideoFile(
+        return VideoFile(
             id: url.path,
             name: url.deletingPathExtension().lastPathComponent,
             path: url.path,
@@ -462,18 +522,6 @@ struct LibraryView: View {
             folderPath: folderPath,
             createdAt: Date().timeIntervalSince1970
         )
-        Database.shared.upsertVideo(video)
-        Task.detached(priority: .utility) {
-            if let info = await MediaInfoService.shared.probe(url: url) {
-                if var updated = Database.shared.video(path: url.path) {
-                    updated.duration = info.duration
-                    updated.width = info.width
-                    updated.height = info.height
-                    updated.codec = info.codec
-                    Database.shared.upsertVideo(updated)
-                }
-            }
-        }
     }
 }
 
@@ -624,11 +672,20 @@ struct FolderDetailView: View {
     }
 
     private func load() {
-        let all = Database.shared.allVideos().filter { !$0.isSource }
-        allVideos = VideoLibraryService.shared.videos(inFolder: path, all: all)
-        directVideos = all.filter { $0.folderPath == path }
-            .sorted { NaturalCompare.compare($0.name, $1.name) < 0 }
-        subfolders = VideoLibraryService.shared.subfolders(of: path, videos: all, roots: roots)
+        let folderPath = path
+        let folderRoots = roots
+        Task.detached(priority: .userInitiated) {
+            let all = Database.shared.allVideos().filter { !$0.isSource }
+            let scoped = VideoLibraryService.shared.videos(inFolder: folderPath, all: all)
+            let direct = all.filter { $0.folderPath == folderPath }
+                .sorted { NaturalCompare.compare($0.name, $1.name) < 0 }
+            let subs = VideoLibraryService.shared.subfolders(of: folderPath, videos: all, roots: folderRoots)
+            await MainActor.run {
+                allVideos = scoped
+                directVideos = direct
+                subfolders = subs
+            }
+        }
     }
 
     private func play(_ video: VideoFile) {

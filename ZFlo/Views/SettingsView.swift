@@ -3,6 +3,7 @@ import UIKit
 
 /// 设置页：解析链接 / 源管理偏好 / 媒体库管理 / 关于
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var parseURL = ""
     @State private var showingParser = false
     @State private var showingSourcePrefs = false
@@ -84,6 +85,11 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
         .sheet(isPresented: $showingParser) {
             ParserResultView(url: parseURL.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -98,9 +104,16 @@ struct SettingsView: View {
     }
 
     private func reloadStats() {
-        mediaCount = Database.shared.allVideos().filter { !$0.isSource }.count
-        let size = FileSystem.directorySize(FileSystem.mediaDir)
-        storageUsed = Formatters.size(size)
+        Task.detached(priority: .userInitiated) {
+            let count = Database.shared.allVideos().filter { !$0.isSource }.count
+            // 目录占用统计会遍历整个文件系统，绝不能放主线程
+            let size = FileSystem.directorySize(FileSystem.mediaDir)
+            let text = Formatters.size(size)
+            await MainActor.run {
+                mediaCount = count
+                storageUsed = text
+            }
+        }
     }
 }
 

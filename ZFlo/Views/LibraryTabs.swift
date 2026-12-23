@@ -1,5 +1,4 @@
 import SwiftUI
-import GRDB
 
 /// 播放列表 / 收藏 / 统计 / 下载
 
@@ -8,6 +7,7 @@ import GRDB
 struct PlaylistsView: View {
     @EnvironmentObject var appState: AppState
     @State private var playlists: [Playlist] = []
+    @State private var itemCounts: [String: Int] = [:]
     @State private var showingNew = false
     @State private var newName = ""
 
@@ -58,7 +58,9 @@ struct PlaylistsView: View {
     }
 
     private func reload() {
-        playlists = Database.shared.allPlaylists()
+        let list = Database.shared.allPlaylists()
+        playlists = list
+        itemCounts = Database.shared.playlistItemCounts()
     }
 
     @ViewBuilder
@@ -75,17 +77,13 @@ struct PlaylistsView: View {
     }
 
     private func itemCountText(_ playlist: Playlist) -> String {
-        let count = Database.shared.playlistItems(id: playlist.id).count
-        return "\(count) 个视频"
+        "\(itemCounts[playlist.id] ?? 0) 个视频"
     }
 
     private func deletePlaylists(_ offsets: IndexSet) {
         for idx in offsets {
             let pl = playlists[idx]
-            try? Database.shared.dbQueue.write { db in
-                try Playlist.filter(Column("id") == pl.id).deleteAll(db)
-                try PlaylistItem.filter(Column("playlistId") == pl.id).deleteAll(db)
-            }
+            Database.shared.deletePlaylist(playlistId: pl.id)
         }
         reload()
     }
@@ -101,7 +99,38 @@ struct PlaylistDetailView: View {
             if videos.isEmpty {
                 EmptyStateView(icon: "list.bullet.rectangle", title: "列表是空的", subtitle: "长按视频卡片，选择「加入播放列表」")
             } else {
-                VideoGrid(videos: videos, onPlay: play)
+                List {
+                    ForEach(videos, id: \.id) { video in
+                        Button {
+                            play(video)
+                        } label: {
+                            HStack(spacing: 10) {
+                                VideoThumbnail(video: video, iconSize: 16, placeholderIcon: "play.rectangle")
+                                    .frame(width: 64, height: 40)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(video.name).font(.subheadline).lineLimit(2)
+                                    Text(Formatters.duration(video.duration))
+                                        .font(.caption2)
+                                        .foregroundColor(.textSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle.fill")
+                                    .foregroundColor(Color.accent)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                remove(video)
+                            } label: {
+                                Label("移出列表", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .background(Color.background)
             }
         }
         .navigationTitle(playlist.name)
@@ -112,51 +141,59 @@ struct PlaylistDetailView: View {
         }
     }
 
+    private func remove(_ video: VideoFile) {
+        Database.shared.deletePlaylistItem(playlistId: playlist.id, videoPath: video.path)
+        loadVideos()
+    }
+
     private func loadVideos() {
-        let items = Database.shared.playlistItems(id: playlist.id)
-            .sorted { $0.sortOrder < $1.sortOrder }
-        // 源视频按 networkUrl 兜底；在线搜索结果不在库里时从合成 path 还原可播放条目
-        videos = items.compactMap { item in
-            if let found = Database.shared.video(path: item.videoPath)
-                ?? Database.shared.video(networkUrl: item.videoPath) {
-                return found
-            }
-            let path = item.videoPath
-            let networkUrl: String?
-            if path.hasPrefix("http://") || path.hasPrefix("https://") {
-                networkUrl = path
-            } else if let range = path.range(of: ":http") {
-                networkUrl = String(path[range.lowerBound...].dropFirst())
-            } else {
-                networkUrl = nil
-            }
-            guard let networkUrl else { return nil }
-            var referer: String?
-            var userAgent: String?
-            if let colon = path.firstIndex(of: ":"), path[..<colon].contains("-") {
-                let sourceId = String(path[..<colon])
-                if let source = Database.shared.source(id: sourceId) {
-                    referer = source.headers["Referer"]
-                    userAgent = source.headers["User-Agent"]
+        let playlistId = playlist.id
+        Task.detached(priority: .userInitiated) {
+            let items = Database.shared.playlistItems(id: playlistId)
+                .sorted { $0.sortOrder < $1.sortOrder }
+            let list: [VideoFile] = items.compactMap { item in
+                if let found = Database.shared.video(path: item.videoPath)
+                    ?? Database.shared.video(networkUrl: item.videoPath) {
+                    return found
                 }
+                let path = item.videoPath
+                let networkUrl: String?
+                if path.hasPrefix("http://") || path.hasPrefix("https://") {
+                    networkUrl = path
+                } else if let range = path.range(of: ":http") {
+                    networkUrl = String(path[range.lowerBound...].dropFirst())
+                } else {
+                    networkUrl = nil
+                }
+                guard let networkUrl else { return nil }
+                var referer: String?
+                var userAgent: String?
+                if let colon = path.firstIndex(of: ":"), path[..<colon].contains("-") {
+                    let sourceId = String(path[..<colon])
+                    if let source = Database.shared.source(id: sourceId) {
+                        referer = source.headers["Referer"]
+                        userAgent = source.headers["User-Agent"]
+                    }
+                }
+                let name = Database.shared.position(key: networkUrl)?.name
+                    ?? URL(string: networkUrl)?.lastPathComponent
+                    ?? "在线视频"
+                return VideoFile(
+                    id: path,
+                    name: name,
+                    path: path,
+                    size: 0,
+                    extension: "",
+                    folderPath: "在线播放",
+                    sourceId: "online",
+                    sourceName: "在线播放",
+                    sourceType: "vod",
+                    networkUrl: networkUrl,
+                    referer: referer,
+                    userAgent: userAgent
+                )
             }
-            let name = Database.shared.position(key: networkUrl)?.name
-                ?? URL(string: networkUrl)?.lastPathComponent
-                ?? "在线视频"
-            return VideoFile(
-                id: path,
-                name: name,
-                path: path,
-                size: 0,
-                extension: "",
-                folderPath: "在线播放",
-                sourceId: "online",
-                sourceName: "在线播放",
-                sourceType: "vod",
-                networkUrl: networkUrl,
-                referer: referer,
-                userAgent: userAgent
-            )
+            await MainActor.run { videos = list }
         }
     }
 
@@ -297,18 +334,58 @@ struct StatsView: View {
     @State private var showingSettings = false
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            // 单层自绘顶栏：左侧退出按钮、紧邻右侧「统计」标题、最右侧设置齿轮严格同一行上下对齐
+            HStack(spacing: 12) {
+                Button {
+                    closeStats()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("退出统计")
+
+                Text("统计")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.textPrimary)
+
+                Spacer()
+
+                Button {
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.accent)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+            }
+            .frame(height: 44)
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            // 剩余元素整体上移：紧跟顶栏，不再被内层 NavigationStack 的第二行工具栏占位
             ScrollView {
-                VStack(spacing: 16) {
-                    HStack {
+                VStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         StatCard(icon: "clock.fill", color: .accent, title: "总观看时长",
                                  value: String(format: "%.1f 小时", stats.totalWatchTime / 3600))
                         StatCard(icon: "play.circle.fill", color: .success, title: "总播放次数",
-                                 value: "\(stats.videoWatchCount.values.reduce(0, +))")
+                                 value: "\(stats.videoWatchCount.values.reduce(0, +))" as String)
                     }
-                    HStack {
+                    HStack(spacing: 12) {
                         StatCard(icon: "film.fill", color: .warning, title: "看过影片",
-                                 value: "\(stats.videoWatchCount.count)")
+                                 value: "\(stats.videoWatchCount.count)" as String)
                         StatCard(icon: "calendar", color: .favorite, title: "最近 7 天",
                                  value: "\(last7DaysDuration / 60) 分钟")
                     }
@@ -330,26 +407,24 @@ struct StatsView: View {
                         .background(Color.surface, in: RoundedRectangle(cornerRadius: .radiusCard))
                     }
                 }
-                .padding()
-            }
-            .navigationTitle("统计")
-            .navigationBarTitleDisplayMode(.inline)
-            .background(Color.background.ignoresSafeArea())
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "gearshape.fill")
-                    }
-                }
-            }
-            .sheet(isPresented: $showingSettings) {
-                SettingsView()
-            }
-            .onAppear(perform: load)
-            .onChange(of: appState.currentTab) { _, tab in
-                if tab == .stats { load() }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.background.ignoresSafeArea())
+        .sheet(isPresented: $showingSettings) {
+            SettingsView()
+        }
+        .onAppear(perform: load)
+        .onChange(of: appState.currentTab) { _, tab in
+            if tab == .stats { load() }
+        }
+    }
+
+    private func closeStats() {
+        let prev = appState.previousTab
+        appState.currentTab = (prev == .stats || prev == .search) ? .library : prev
     }
 
     private var last7DaysDuration: Int {
@@ -357,7 +432,6 @@ struct StatsView: View {
         let weekAgo = now - 7 * 86400
         return stats.dailyStats
             .filter { key, _ in
-                // 简化：key 是 YYYY-MM-DD，用日期比较
                 if let date = DateFormatter.zhDate.date(from: key) {
                     return date.timeIntervalSince1970 >= weekAgo
                 }
@@ -368,17 +442,23 @@ struct StatsView: View {
     }
 
     private func load() {
-        stats = Database.shared.loadStats()
-        topVideos = stats.videoWatchCount
-            .sorted { $0.value > $1.value }
-            .prefix(10)
-            .map { key, count in
-                let name = Database.shared.position(key: key)?.name
-                    ?? Database.shared.video(path: key)?.name
-                    ?? Database.shared.video(networkUrl: key)?.name
-                    ?? key
-                return (name: name, count: count, duration: stats.videoWatchDuration[key] ?? 0)
+        Task.detached(priority: .userInitiated) {
+            let loadedStats = Database.shared.loadStats()
+            let entries = loadedStats.videoWatchCount
+                .sorted { $0.value > $1.value }
+                .prefix(10)
+                .map { key, count in
+                    let name = Database.shared.position(key: key)?.name
+                        ?? Database.shared.video(path: key)?.name
+                        ?? Database.shared.video(networkUrl: key)?.name
+                        ?? key
+                    return (name: name, count: count, duration: loadedStats.videoWatchDuration[key] ?? 0)
+                }
+            await MainActor.run {
+                stats = loadedStats
+                topVideos = entries
             }
+        }
     }
 }
 

@@ -12,6 +12,21 @@ final class DownloadService: NSObject, ObservableObject {
 
     private var activeTasks: [String: Task<Void, Never>] = [:]
     private let concurrencyLimit = 4
+    // 进度落库与 @Published 刷新节流：避免下载速度较快时每秒数十次写 SQLite + 全量重刷 tasks 把主线程拖卡
+    private let progressLock = NSLock()
+    private var lastPersistByTask: [String: TimeInterval] = [:]
+    private var pendingPublish = false
+
+    private func progressShouldPersist(_ taskID: String, force: Bool) -> Bool {
+        let now = Date().timeIntervalSince1970
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        if force || now - (lastPersistByTask[taskID] ?? 0) >= 0.5 {
+            lastPersistByTask[taskID] = now
+            return true
+        }
+        return false
+    }
 
     private override init() {
         super.init()
@@ -94,6 +109,12 @@ final class DownloadService: NSObject, ObservableObject {
         t.status = "running"
         t.errorText = nil
         t.updatedAt = Date().timeIntervalSince1970
+        statusCacheLock.lock()
+        statusCache[taskID] = "running"
+        statusCacheLock.unlock()
+        progressLock.lock()
+        lastPersistByTask[taskID] = 0
+        progressLock.unlock()
         update(t)
 
         let job = Task { [weak self] in
@@ -110,6 +131,9 @@ final class DownloadService: NSObject, ObservableObject {
     func pause(taskID: String) {
         activeTasks[taskID]?.cancel()
         activeTasks[taskID] = nil
+        statusCacheLock.lock()
+        statusCache[taskID] = "paused"
+        statusCacheLock.unlock()
         if var t = Database.shared.downloadTask(id: taskID) {
             if t.status == "running" {
                 t.status = "paused"
@@ -122,6 +146,9 @@ final class DownloadService: NSObject, ObservableObject {
     func remove(taskID: String) {
         activeTasks[taskID]?.cancel()
         activeTasks[taskID] = nil
+        statusCacheLock.lock()
+        statusCache.removeValue(forKey: taskID)
+        statusCacheLock.unlock()
         if let t = Database.shared.downloadTask(id: taskID) {
             try? FileManager.default.removeItem(atPath: t.destPath)
             try? FileManager.default.removeItem(at: tmpDir(for: t))
@@ -132,9 +159,40 @@ final class DownloadService: NSObject, ObservableObject {
         reload()
     }
 
-    private func update(_ task: DownloadTask) {
-        try? Database.shared.dbQueue.write { db in try task.upsert(db) }
-        reload()
+    private var pendingTasksByID: [String: DownloadTask] = [:]
+
+    private func update(_ task: DownloadTask, throttled: Bool = false) {
+        if !throttled || progressShouldPersist(task.id, force: false) {
+            try? Database.shared.dbQueue.write { db in try task.upsert(db) }
+        }
+        publishInMemoryOnly(task)
+    }
+
+    private func publishInMemoryOnly(_ task: DownloadTask) {
+        progressLock.lock()
+        pendingTasksByID[task.id] = task
+        if pendingPublish {
+            progressLock.unlock()
+            return
+        }
+        pendingPublish = true
+        progressLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            self.progressLock.lock()
+            self.pendingPublish = false
+            let pending = self.pendingTasksByID
+            self.pendingTasksByID.removeAll()
+            self.progressLock.unlock()
+            var list = self.tasks
+            var indexByID: [String: Int] = [:]
+            for (i, item) in list.enumerated() { indexByID[item.id] = i }
+            for (id, item) in pending {
+                if let idx = indexByID[id] { list[idx] = item }
+                else { list.insert(item, at: 0) }
+            }
+            self.tasks = list
+        }
     }
 
     private func sanitize(_ name: String) -> String {
@@ -197,8 +255,18 @@ final class DownloadService: NSObject, ObservableObject {
         clearActive(taskID: taskID)
     }
 
+    private var statusCache: [String: String] = [:]
+    private let statusCacheLock = NSLock()
+
     private func isCancelledOrPaused(_ taskID: String) -> Bool {
-        Task.isCancelled || (Database.shared.downloadTask(id: taskID)?.status == "paused")
+        if Task.isCancelled { return true }
+        statusCacheLock.lock()
+        let cachedPaused = statusCache[taskID] == "paused"
+        statusCacheLock.unlock()
+        if cachedPaused { return true }
+        // running 不永久缓存（外部暂停后取消 Task 同时会把 statusCache 置为 paused，最多多读一次库）
+        let status = Database.shared.downloadTask(id: taskID)?.status ?? ""
+        return status == "paused"
     }
 
     // MARK: - 直链下载
@@ -298,7 +366,7 @@ final class DownloadService: NSObject, ObservableObject {
                 t.downloadedSize = offset
                 t.totalSize = total
                 t.updatedAt = Date().timeIntervalSince1970
-                update(t)
+                update(t, throttled: true)
             } catch {
                 if isCancelledOrPaused(taskID) { markPaused(taskID: taskID); return }
                 fail(taskID: taskID, error: error.localizedDescription)
@@ -340,7 +408,7 @@ final class DownloadService: NSObject, ObservableObject {
             updated.downloadedSize = written
             if total > 0 { updated.totalSize = total }
             updated.updatedAt = Date().timeIntervalSince1970
-            self.update(updated)
+            self.update(updated, throttled: true)
         }
 
         switch result {
@@ -456,7 +524,7 @@ final class DownloadService: NSObject, ObservableObject {
                         t.downloadedSize = Int64(completedCount)
                         t.totalSize = Int64(total)
                         t.updatedAt = Date().timeIntervalSince1970
-                        self.update(t)
+                        self.update(t, throttled: true)
                     }
                 }
                 if isCancelledOrPaused(taskID) || failedCount >= 3 {
@@ -619,10 +687,11 @@ private final class StreamDownloadRunner: NSObject, URLSessionDownloadDelegate, 
     func run(request: URLRequest,
              destination: URL,
              onProgress: @escaping (Int64, Int64) -> Void) async -> Result {
-        lock.lock()
-        let key = nextKey
-        nextKey += 1
-        lock.unlock()
+        let key = lock.withLock {
+            let k = nextKey
+            nextKey += 1
+            return k
+        }
         return await withTaskCancellationHandler(operation: {
             await withCheckedContinuation { (continuation: CheckedContinuation<Result, Never>) in
                 let ctx = Context(dest: destination, continuation: continuation, onProgress: onProgress)
@@ -630,12 +699,12 @@ private final class StreamDownloadRunner: NSObject, URLSessionDownloadDelegate, 
                 config.timeoutIntervalForResource = 7200
                 let session = URLSession(configuration: config, delegate: self, delegateQueue: OperationQueue())
                 let task = session.downloadTask(with: request)
-                lock.lock()
-                ctx.session = session
-                contexts[key] = ctx
-                // 用 taskDescription 存 key，避免 taskIdentifier 跨 session 冲突
-                task.taskDescription = "zflo-stream-\(key)"
-                lock.unlock()
+                lock.withLock {
+                    ctx.session = session
+                    contexts[key] = ctx
+                    // 用 taskDescription 存 key，避免 taskIdentifier 跨 session 冲突
+                    task.taskDescription = "zflo-stream-\(key)"
+                }
                 task.resume()
                 // 防止在 continuation 注册前就被取消导致漏取消
                 if Task.isCancelled { cancel(key: key) }

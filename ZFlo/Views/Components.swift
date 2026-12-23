@@ -61,26 +61,68 @@ enum CoverURL {
 
 @MainActor
 enum VideoThumbnailLoader {
+    private static let imageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
     static func load(_ video: VideoFile) async -> UIImage? {
         if video.isSource {
             guard let raw = CoverURL.absolute(video.thumbnail, base: video.networkUrl ?? video.path) else { return nil }
-            if let cached = RemoteImageService.shared.cachedImage(for: raw) { return cached }
-            return await RemoteImageService.shared.image(for: raw, referer: video.referer)
+            if let cached = imageCache.object(forKey: raw as NSString) { return cached }
+            if let cached = await RemoteImageService.shared.cachedImageAsync(for: raw) {
+                imageCache.setObject(cached, forKey: raw as NSString, cost: Int(cached.size.width * cached.size.height * 4))
+                return cached
+            }
+            let loaded = await RemoteImageService.shared.image(for: raw, referer: video.referer)
+            if let loaded { imageCache.setObject(loaded, forKey: raw as NSString, cost: Int(loaded.size.width * loaded.size.height * 4)) }
+            return loaded
         }
-        if let cached = ThumbnailService.shared.thumbURL(for: video) {
-            return UIImage(contentsOfFile: cached.path)
+        if let cached = imageCache.object(forKey: video.id as NSString) { return cached }
+        if let cachedURL = ThumbnailService.shared.thumbURL(for: video) {
+            let img = await decodeFileAsync(cachedURL)
+            if let img { imageCache.setObject(img, forKey: video.id as NSString) }
+            return img
         }
-        return await withCheckedContinuation { continuation in
+        let generated: URL? = await withCheckedContinuation { continuation in
             // thumbnail(for:completion:) 若命中缓存会直接返回 URL 且不回调 completion；
             // 两种情况都必须 resume，否则 continuation 永不返回（视图一直占位）。
             let immediate = ThumbnailService.shared.thumbnail(for: video) { url in
-                let image = url.flatMap { UIImage(contentsOfFile: $0.path) }
-                continuation.resume(returning: image)
+                continuation.resume(returning: url)
             }
             if let immediate {
-                continuation.resume(returning: UIImage(contentsOfFile: immediate.path))
+                continuation.resume(returning: immediate)
             }
         }
+        guard let url = generated else { return nil }
+        let img = await decodeFileAsync(url)
+        if let img { imageCache.setObject(img, forKey: video.id as NSString) }
+        return img
+    }
+
+    /// 后台读盘并下采样解码，避免卡片出现时主线程同步解码大图
+    private static func decodeFileAsync(_ url: URL) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let src = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+                    return UIImage(data: data)
+                }
+                let opts = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 480
+                ] as CFDictionary
+                guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts) else {
+                    return UIImage(data: data)
+                }
+                return UIImage(cgImage: cg)
+            }
+        }.value
     }
 }
 
@@ -449,6 +491,7 @@ struct PlaylistPickerView: View {
     let video: VideoFile
     @Environment(\.dismiss) private var dismiss
     @State private var playlists: [Playlist] = []
+    @State private var itemCounts: [String: Int] = [:]
     @State private var newName = ""
     @State private var showingNew = false
 
@@ -469,7 +512,7 @@ struct PlaylistPickerView: View {
                                 .foregroundColor(Color.accent)
                             Text(playlist.name)
                             Spacer()
-                            Text("\(Database.shared.playlistItems(id: playlist.id).count)")
+                            Text("\(itemCounts[playlist.id] ?? 0)")
                                 .font(.caption)
                                 .foregroundColor(.textSecondary)
                         }
@@ -507,6 +550,7 @@ struct PlaylistPickerView: View {
 
     private func reload() {
         playlists = Database.shared.allPlaylists()
+        itemCounts = Database.shared.playlistItemCounts()
     }
 }
 
