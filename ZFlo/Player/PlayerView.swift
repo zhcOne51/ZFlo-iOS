@@ -62,8 +62,8 @@ struct PlayerView: View {
                 onPanBegin: { location in
                     handlePanBegin(at: location)
                 },
-                onPanChange: { translation, location in
-                    handlePanChange(translation: translation, at: location)
+                onPanChange: { translation, location, viewSize in
+                    handlePanChange(translation: translation, at: location, viewSize: viewSize)
                 },
                 onPanEnd: {
                     handlePanEnd()
@@ -93,19 +93,7 @@ struct PlayerView: View {
             }
 
             if let hud {
-                VStack {
-                    if hud.placement == .top {
-                        hudView(hud)
-                            .padding(.top, 72)
-                    } else {
-                        Spacer()
-                        hudView(hud)
-                        Spacer()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-                .zIndex(3)
+                hudOverlayView(hud)
             }
 
             if presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
@@ -267,6 +255,7 @@ struct PlayerView: View {
             PlayerProgressBar(
                 time: presentation.displayTime,
                 duration: presentation.engine.duration,
+                externalPreview: seekPreview,
                 onSeek: { target in
                     presentation.seek(to: target)
                     showHUD(icon: "arrow.left.and.right",
@@ -442,6 +431,22 @@ struct PlayerView: View {
 
     // MARK: - HUD
 
+    private func hudOverlayView(_ hud: PlayerHUD) -> some View {
+        VStack {
+            if hud.placement == .top {
+                hudView(hud).padding(.top, 88)
+            } else {
+                Spacer(minLength: 0)
+                hudView(hud)
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: hud.placement == .top ? .top : .center)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .zIndex(10)
+    }
+
     private func hudView(_ hud: PlayerHUD) -> some View {
         HStack(spacing: 8) {
             Image(systemName: hud.icon)
@@ -572,58 +577,74 @@ struct PlayerView: View {
         cancelAutoHide()
     }
 
-    private func handlePanChange(translation: CGSize, at location: CGPoint) {
+    private func handlePanChange(translation: CGSize, at location: CGPoint, viewSize: CGSize) {
+        // 与网页端 PlayerView.jsx onTouchMove 完全一致的规则
         if dragAxis == nil {
             let dx = translation.width
             let dy = translation.height
             guard abs(dx) > 12 || abs(dy) > 12 else { return }
-            dragAxis = abs(dx) > abs(dy) * 1.3 ? .horizontal : .vertical
+            if abs(dy) > 12, abs(dy) > abs(dx) * 1.5 {
+                dragAxis = .vertical
+            } else if abs(dx) > 12, abs(dx) > abs(dy) * 1.5 {
+                dragAxis = .horizontal
+            } else {
+                return
+            }
             dragStartTime = presentation.displayTime
             dragStartVolume = presentation.engine.volume
             dragStartBrightness = UIScreen.main.brightness
+            cancelAutoHide()
         }
         guard let axis = dragAxis else { return }
-        let width = max(1, UIScreen.main.bounds.width)
+        let width = max(1, viewSize.width > 10 ? viewSize.width : max(viewSize.height, UIScreen.main.bounds.width))
+        let height = max(1, viewSize.height > 10 ? viewSize.height : UIScreen.main.bounds.height)
 
         switch axis {
         case .horizontal:
             let duration = presentation.engine.duration
-            var target = max(0, dragStartTime + Double(translation.width) / Double(width) * 120)
+            let sw = max(200, width)
+            // 网页端公式：span = max(dur / 4, 30)，滑满一屏宽度 = 快进总时长的 1/4（最少 30 秒）
+            let span = max(duration / 4, 30)
+            let rate = span / sw
+            var target = max(0, dragStartTime + Double(translation.width) * rate)
             if duration > 1 { target = min(target, max(0, duration - 0.5)) }
             seekPreview = target
+            let diffSec = Int(abs(target - dragStartTime).rounded())
             showHUD(icon: target >= dragStartTime ? "goforward" : "gobackward",
-                    text: "\(timeText(target)) / \(Formatters.duration(duration > 0 ? duration : nil))",
-                    duration: 10)
+                    text: "\(Formatters.duration(target)) / \(Formatters.duration(duration > 0 ? duration : nil)) (\(diffSec)s)",
+                    duration: 10, placement: .top)
         case .vertical:
+            // 网页端：左半屏亮度、右半屏音量；纵向滑满 70% 屏高 = 0→100% 变化
             let dy = Double(translation.height)
+            let delta = -dy / max(1.0, Double(height) * 0.7)
             if location.x < width / 2 {
-                let newVolume = min(1, max(0, dragStartVolume - dy / 600))
-                presentation.setVolume(newVolume)
-                showHUD(icon: newVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                        text: "音量 \(Int(newVolume * 100))%",
-                        duration: 10)
-            } else {
-                let newBrightness = min(1, max(0, dragStartBrightness - dy / 600))
+                let newBrightness = min(1, max(0.05, dragStartBrightness + delta))
                 UIScreen.main.brightness = newBrightness
                 showHUD(icon: "sun.max.fill",
                         text: "亮度 \(Int(newBrightness * 100))%",
-                        duration: 10)
+                        duration: 10, placement: .top)
+            } else {
+                let newVolume = min(1, max(0, dragStartVolume + delta))
+                presentation.setVolume(newVolume)
+                showHUD(icon: newVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        text: "音量 \(Int(newVolume * 100))%",
+                        duration: 10, placement: .top)
             }
         }
     }
 
     private func handlePanEnd() {
         if dragAxis == .horizontal, let target = seekPreview {
+            seekPreview = nil
             presentation.seek(to: target)
-            if let current = hud {
-                showHUD(icon: current.icon, text: current.text, duration: 0.6)
-            }
-        } else if hud != nil {
             cancelHUD()
+            scheduleAutoHide()
+        } else {
+            seekPreview = nil
+            if hud != nil { cancelHUD() }
+            scheduleAutoHide()
         }
         dragAxis = nil
-        seekPreview = nil
-        scheduleAutoHide()
     }
 
     private func seek(by delta: Double) {
@@ -799,7 +820,7 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
     var onDoubleTap: ((CGPoint) -> Void)?
     var onLongPressChange: ((Bool) -> Void)?
     var onPanBegin: ((CGPoint) -> Void)?
-    var onPanChange: ((CGSize, CGPoint) -> Void)?
+    var onPanChange: ((CGSize, CGPoint, CGSize) -> Void)?
     var onPanEnd: (() -> Void)?
 
     private lazy var singleTap: UITapGestureRecognizer = {
@@ -881,7 +902,7 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
         case .changed:
             guard longPress.state != .began && longPress.state != .changed else { return }
             let t = g.translation(in: self)
-            onPanChange?(CGSize(width: t.x, height: t.y), g.location(in: self))
+            onPanChange?(CGSize(width: t.x, height: t.y), g.location(in: self), bounds.size)
         case .ended, .cancelled, .failed:
             onPanEnd?()
         default:
@@ -947,7 +968,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     var onDoubleTap: (CGPoint) -> Void
     var onLongPressChange: ((Bool) -> Void)? = nil
     var onPanBegin: (CGPoint) -> Void
-    var onPanChange: (CGSize, CGPoint) -> Void
+    var onPanChange: (CGSize, CGPoint, CGSize) -> Void
     var onPanEnd: () -> Void
     var doubleTapEnabled: Bool = true
     var topBarHeight: CGFloat = 0
@@ -983,12 +1004,13 @@ struct PlayerGestureOverlay: UIViewRepresentable {
 struct PlayerProgressBar: View {
     let time: Double
     let duration: Double
+    var externalPreview: Double? = nil
     var onSeek: (Double) -> Void
     var onScrubbingChanged: (Bool) -> Void = { _ in }
 
     @State private var previewTime: Double?
 
-    private var shownTime: Double { previewTime ?? max(0, time) }
+    private var shownTime: Double { previewTime ?? externalPreview ?? max(0, time) }
 
     var body: some View {
         VStack(spacing: 2) {
