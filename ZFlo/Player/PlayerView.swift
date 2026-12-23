@@ -542,18 +542,20 @@ struct PlayerView: View {
                 presentation.engine.resume()
             }
             cancelAutoHide()
-            showHUD(icon: "forward.fill", text: "2倍速播放中", duration: 1.0, placement: .top)
+            TopSpeedBadge.shared.show(text: "2倍速播放中", autoHideAfter: 1.0)
         } else if let saved = longPressSavedRate {
             longPressSavedRate = nil
             presentation.setRate(saved)
             if !longPressWasPlaying {
                 presentation.engine.pause()
             }
+            TopSpeedBadge.shared.dismissNow()
             scheduleAutoHide()
         }
     }
 
     private func restoreLongPressIfNeeded() {
+        TopSpeedBadge.shared.dismissNow()
         guard let saved = longPressSavedRate else { return }
         longPressSavedRate = nil
         presentation.setRate(saved)
@@ -714,6 +716,80 @@ struct PlayerHUD: Equatable {
     let icon: String
     let text: String
     var placement: Placement = .center
+}
+
+/// 长按倍速顶部原生角标：直接挂在当前前台 window 上，绝对定位于屏幕顶部居中（不受 SwiftUI ZStack 布局影响）
+final class TopSpeedBadge {
+    static let shared = TopSpeedBadge()
+    private var container: UIView?
+    private var hideWork: DispatchWorkItem?
+
+    func show(text: String, autoHideAfter: TimeInterval) {
+        DispatchQueue.main.async {
+            self.hideWork?.cancel()
+            self.container?.removeFromSuperview()
+            self.container = nil
+
+            guard let window = self.targetWindow() else { return }
+            let width: CGFloat = 160
+            let height: CGFloat = 38
+            let screenW = window.bounds.width
+            // 屏幕上方：紧贴顶部安全区下沿（若控制栏可见也位于顶栏下沿附近的最上方区域，但此处直接放顶部 18pt 处最醒目）
+            let topY = max(window.safeAreaInsets.top, 20) + 10
+            let box = UIView(frame: CGRect(x: (screenW - width) / 2, y: topY, width: width, height: height))
+            box.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+            box.layer.cornerRadius = height / 2
+            box.clipsToBounds = true
+            box.isUserInteractionEnabled = false
+
+            let icon = UIImageView(image: UIImage(systemName: "forward.fill"))
+            icon.tintColor = .white
+            icon.contentMode = .scaleAspectFit
+            icon.frame = CGRect(x: 22, y: 11, width: 16, height: 16)
+            box.addSubview(icon)
+
+            let label = UILabel(frame: CGRect(x: 44, y: 0, width: width - 48, height: height))
+            label.text = text
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 14, weight: .medium)
+            label.textAlignment = .left
+            box.addSubview(label)
+
+            box.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
+            window.addSubview(box)
+            window.bringSubviewToFront(box)
+            self.container = box
+
+            let work = DispatchWorkItem { [weak self] in
+                self?.dismissNow()
+            }
+            self.hideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + autoHideAfter, execute: work)
+        }
+    }
+
+    func dismissNow() {
+        hideWork?.cancel()
+        hideWork = nil
+        container?.removeFromSuperview()
+        container = nil
+    }
+
+    private func targetWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        // 优先取播放器 VC 所在的 window（前台全屏模态 window）
+        for scene in scenes where scene.activationState == .foregroundActive {
+            if let key = scene.windows.first(where: { $0.isKeyWindow }), key.rootViewController != nil {
+                return key
+            }
+        }
+        for scene in scenes {
+            if let visible = scene.windows.last(where: { !$0.isHidden }), visible.rootViewController != nil {
+                return visible
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - UIKit 手势识别层（核心：绝不拦截 UIButton / UIControl 的触摸）
@@ -974,21 +1050,91 @@ struct PlayerProgressBar: View {
     }
 }
 
-/// 支持点击轨道直接跳转的 UISlider（默认 UISlider 只能按住圆点拖动，点空白处不跳值）
-final class TappableSlider: UISlider {
+/// 支持点击轨道任意位置直接跳转的进度条（完全接管触摸，不受系统 UISlider 滑块吸附干扰）
+final class TapSeekSlider: UIControl {
+    var minimumValue: Float = 0
+    var maximumValue: Float = 1
+    var value: Float = 0
+    var minimumTrackTintColor: UIColor = .systemBlue
+    var maximumTrackTintColor: UIColor = UIColor.white.withAlphaComponent(0.25)
+    private let trackView = UIView()
+    private let fillView = UIView()
+    private let thumbView = UIView()
+    private(set) var isTrackingTouch = false
+    var onScrubChanged: ((Float, Bool) -> Void)? // (value, isFinal)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        trackView.backgroundColor = maximumTrackTintColor
+        fillView.backgroundColor = minimumTrackTintColor
+        thumbView.backgroundColor = .white
+        addSubview(trackView)
+        addSubview(fillView)
+        addSubview(thumbView)
+        isAccessibilityElement = true
+        accessibilityTraits = .adjustable
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let h = bounds.height
+        let w = bounds.width
+        let trackH: CGFloat = 3
+        let thumbD: CGFloat = isTrackingTouch ? 16 : 13
+        let trackY = (h - trackH) / 2
+        let ratio = CGFloat(max(0, min(1, (value - minimumValue) / max(0.0001, maximumValue - minimumValue))))
+        let thumbX = max(0, min(w, ratio * w))
+        trackView.frame = CGRect(x: 0, y: trackY, width: w, height: trackH)
+        trackView.layer.cornerRadius = trackH / 2
+        fillView.frame = CGRect(x: 0, y: trackY, width: thumbX, height: trackH)
+        fillView.layer.cornerRadius = trackH / 2
+        thumbView.frame = CGRect(x: thumbX - thumbD / 2, y: (h - thumbD) / 2, width: thumbD, height: thumbD)
+        thumbView.layer.cornerRadius = thumbD / 2
+    }
+
+    func updateValue(_ newValue: Float) { value = newValue; setNeedsLayout() }
+    func setValue(_ newValue: Float, animated: Bool) { value = newValue; setNeedsLayout() }
+
+    private func valueForTouch(_ touch: UITouch) -> Float {
+        let x = touch.location(in: self).x
+        let ratio = max(0, min(1, x / max(1, bounds.width)))
+        return minimumValue + Float(ratio) * (maximumValue - minimumValue)
+    }
+
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        let track = trackRect(forBounds: bounds)
-        let thumb = thumbRect(forBounds: bounds, trackRect: track, value: value)
-        let pt = touch.location(in: self)
-        // 点在滑块外（轨道任意位置）：立即把滑块移到点击对应的比例位置
-        if !thumb.insetBy(dx: -10, dy: -14).contains(pt) {
-            let span = max(1, track.width)
-            let ratio = max(0, min(1, (pt.x - track.origin.x) / span))
-            let newValue = minimumValue + Float(ratio) * (maximumValue - minimumValue)
-            setValue(newValue, animated: false)
-            sendActions(for: .valueChanged)
-        }
-        return super.beginTracking(touch, with: event)
+        isTrackingTouch = true
+        let v = valueForTouch(touch)
+        value = v
+        setNeedsLayout()
+        onScrubChanged?(v, false)
+        sendActions(for: .valueChanged)
+        return true
+    }
+
+    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let v = valueForTouch(touch)
+        value = v
+        setNeedsLayout()
+        onScrubChanged?(v, false)
+        sendActions(for: .valueChanged)
+        return true
+    }
+
+    override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+        isTrackingTouch = false
+        let v = touch.map { valueForTouch($0) } ?? value
+        value = v
+        setNeedsLayout()
+        onScrubChanged?(v, true)
+        sendActions(for: .valueChanged)
+    }
+
+    override func cancelTracking(with event: UIEvent?) {
+        isTrackingTouch = false
+        setNeedsLayout()
     }
 }
 
@@ -1002,60 +1148,43 @@ struct ProgressSliderRepresentable: UIViewRepresentable {
     final class Coordinator: NSObject {
         var onEditing: (Bool) -> Void = { _ in }
         var onValue: (Double, Bool) -> Void = { _, _ in }
-        weak var slider: UISlider?
+        var _isDragging = false
 
-        @objc func valueChanged(_ sender: UISlider) {
-            onValue(Double(sender.value), false)
-        }
-
-        @objc func touchDown(_ sender: UISlider) {
-            onEditing(true)
-            onValue(Double(sender.value), false)
-        }
-
-        @objc func touchUp(_ sender: UISlider) {
-            onValue(Double(sender.value), true)
-            onEditing(false)
+        func scrub(_ v: Float, final: Bool) {
+            if !final {
+                // 拖动过程中只回调预览，松手时一并触发 editing(false)
+            } else {
+                onEditing(false)
+            }
+            onValue(Double(v), final)
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UISlider {
-        let s = TappableSlider()
-        context.coordinator.slider = s
-        s.minimumValue = 0
-        s.maximumValue = Float(max(maximum, 1))
-        s.minimumTrackTintColor = UIColor(Color.accent)
-        s.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
-        s.setThumbImage(Self.thumbImage(diameter: 14), for: .normal)
-        s.setThumbImage(Self.thumbImage(diameter: 18), for: .highlighted)
-        s.isEnabled = enabled
+    func makeUIView(context: Context) -> TapSeekSlider {
+        let s = TapSeekSlider()
+        context.coordinator.onEditing = onEditingChanged
+        context.coordinator.onValue = onValueChanged
         let c = context.coordinator
-        c.onEditing = onEditingChanged
-        c.onValue = onValueChanged
-        s.addTarget(c, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
-        s.addTarget(c, action: #selector(Coordinator.touchDown(_:)), for: .touchDown)
-        s.addTarget(c, action: #selector(Coordinator.touchUp(_:)), for: .touchUpInside.union(.touchUpOutside))
+        s.onScrubChanged = { v, isFinal in
+            if !isFinal && !c._isDragging {
+                c._isDragging = true
+                c.onEditing(true)
+            }
+            c.scrub(v, final: isFinal)
+            if isFinal { c._isDragging = false }
+        }
         return s
     }
 
-    func updateUIView(_ uiView: UISlider, context: Context) {
+    func updateUIView(_ uiView: TapSeekSlider, context: Context) {
         context.coordinator.onEditing = onEditingChanged
         context.coordinator.onValue = onValueChanged
         uiView.maximumValue = Float(max(maximum, 1))
         uiView.isEnabled = enabled
-        // 手指按住时不覆盖 slider 位置，否则进度圆点会被回拉
-        if !uiView.isTracking {
-            uiView.value = Float(min(max(value, 0), max(maximum, 1)))
-        }
-    }
-
-    private static func thumbImage(diameter: CGFloat) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: diameter, height: diameter))
-        return renderer.image { ctx in
-            UIColor.white.setFill()
-            ctx.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+        if !uiView.isTrackingTouch {
+            uiView.setValue(Float(min(max(value, 0), max(maximum, 1))), animated: false)
         }
     }
 }
