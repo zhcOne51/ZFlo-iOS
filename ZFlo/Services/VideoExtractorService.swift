@@ -240,10 +240,14 @@ final class VideoExtractorService {
         var seen = Set<String>()
         let defaultHeaders: [String: String] = ["Referer": baseUrl, "User-Agent": Self.userAgent]
 
+        let nonMediaExt = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".bmp",
+                           ".js", ".css", ".json", ".xml", ".html", ".htm", ".txt", ".woff", ".woff2", ".ttf"]
         func add(_ rawUrl: String, type: String, headers: [String: String] = defaultHeaders) {
             let normalized = SourceParser.normalizeEmbeddedURL(rawUrl)
             let url = resolveUrl(normalized, baseUrl: baseUrl)
             guard url.hasPrefix("http"), !seen.contains(url) else { return }
+            let lowerPath = (URL(string: url)?.path ?? "").lowercased()
+            if nonMediaExt.contains(where: { lowerPath.hasSuffix($0) }) { return }
             seen.insert(url)
             videos.append(ExtractedVideo(url: url, type: detectVideoType(url, defaultType: type), headers: headers))
         }
@@ -371,8 +375,10 @@ final class VideoExtractorService {
             return "\(base.scheme ?? "https"):\(raw)"
         }
         if raw.hasPrefix("/") {
-            guard let base = URL(string: baseUrl) else { return raw }
-            return "\(base.scheme ?? "https")://\(base.host ?? "")\(raw)"
+            guard let base = URL(string: baseUrl), let scheme = base.scheme else { return raw }
+            var authority = base.host ?? ""
+            if let port = base.port { authority += ":\(port)" }
+            return "\(scheme)://\(authority)\(raw)"
         }
         guard let resolved = URL(string: raw, relativeTo: URL(string: baseUrl))?.absoluteString else { return raw }
         // 合并路径多余斜杠

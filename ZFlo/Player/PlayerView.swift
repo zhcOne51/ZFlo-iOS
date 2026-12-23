@@ -60,7 +60,10 @@ struct PlayerView: View {
                 },
                 onPanEnd: {
                     handlePanEnd()
-                }
+                },
+                topBarHeight: 86,
+                bottomBarHeight: 152,
+                controlsAreVisible: controlsVisible
             )
             .ignoresSafeArea()
 
@@ -93,15 +96,20 @@ struct PlayerView: View {
                 errorView(err)
             }
 
-            // 控制层
+            // 控制层：顶栏和底栏各自只占自己的区域并拦截点击；中间整块区域不拦截，
+            // 让触摸穿透给下方 UIKit 手势层（保证暂停/控制栏显示时也能横滑、双击、单击隐藏）
             if controlsVisible {
                 VStack(spacing: 0) {
                     topBar
-                    Spacer(minLength: 0)
+                        .allowsHitTesting(true)
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
                     bottomBar
+                        .allowsHitTesting(true)
                 }
+                .allowsHitTesting(false)
                 .transition(.opacity)
-                .allowsHitTesting(true)
             }
 
             if speedMenuOpen {
@@ -142,10 +150,10 @@ struct PlayerView: View {
         .onDisappear {
             cancelAutoHide()
             cancelHUD()
-            // 只有在真正退出播放器时才恢复系统熄屏与亮度（切换会话/展开新全屏时保持）
-            if !appState.isPlayerPresented || presentation.isClosed {
-                UIApplication.shared.isIdleTimerDisabled = false
+            // 窗口隐藏（收起 mini）也会触发 onDisappear：只在真正关闭会话时还原亮度和熄屏
+            if presentation.isClosed {
                 UIScreen.main.brightness = initialBrightness
+                UIApplication.shared.isIdleTimerDisabled = false
             }
             if closeOnDisappear {
                 presentation.close()
@@ -680,14 +688,40 @@ final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: UIGestureRecognizerDelegate
 
-    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        // 只响应落在空白画面上的手势；按钮 / 进度条等 UIControl 一律交给原生控件
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         true
     }
 
+    /// 顶栏/底栏控制区高度：控制栏可见时这些区域内的触摸绝不交给画面手势
+    var topBarHeight: CGFloat = 0
+    var bottomBarHeight: CGFloat = 0
+    var controlsAreVisible: Bool = true
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        return true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // 只接收直接落在本手势层上的触摸；按钮 / 控制层 / 进度条一律放行
-        touch.view === self
+        guard let view = touch.view, view !== self else {
+            // touch.view === self 时也要检查是否落在顶/底控制栏坐标内
+            let loc = touch.location(in: self)
+            if controlsAreVisible, loc.y < topBarHeight || loc.y > bounds.height - bottomBarHeight {
+                return false
+            }
+            return true
+        }
+        // 非本手势层视图：只接受画面区域且不是 UIControl 的触摸
+        var cur: UIView? = view
+        while let v = cur {
+            if v is UIControl { return false }
+            if v === self { break }
+            cur = v.superview
+        }
+        let loc = touch.location(in: self)
+        if controlsAreVisible, loc.y < topBarHeight || loc.y > bounds.height - bottomBarHeight {
+            return false
+        }
+        return loc.y >= (controlsAreVisible ? topBarHeight : 0) && loc.y <= bounds.height - (controlsAreVisible ? bottomBarHeight : 0)
     }
 }
 
@@ -697,6 +731,9 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     var onPanBegin: (CGPoint) -> Void
     var onPanChange: (CGSize, CGPoint) -> Void
     var onPanEnd: () -> Void
+    var topBarHeight: CGFloat = 0
+    var bottomBarHeight: CGFloat = 0
+    var controlsAreVisible: Bool = false
 
     func makeUIView(context: Context) -> PlayerGestureUIView {
         let v = PlayerGestureUIView(frame: .zero)
@@ -714,6 +751,9 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         v.onPanBegin = onPanBegin
         v.onPanChange = onPanChange
         v.onPanEnd = onPanEnd
+        v.topBarHeight = topBarHeight
+        v.bottomBarHeight = bottomBarHeight
+        v.controlsAreVisible = controlsAreVisible
     }
 }
 
@@ -1002,6 +1042,11 @@ struct VLCVideoViewRepresentable: UIViewRepresentable {
     let player: PlayerEngine
 
     func makeUIView(context: Context) -> VLCVideoContainerView {
+        // 每个 PlayerEngine 复用同一个承载视图：窗口 hide/show 不重建 drawable，避免黑屏
+        if let existing = player.currentDrawableView() {
+            player.attachDrawable(existing)
+            return existing
+        }
         let view = VLCVideoContainerView(frame: .zero)
         view.backgroundColor = .black
         view.onSizeChange = { [weak player] size in
@@ -1009,7 +1054,7 @@ struct VLCVideoViewRepresentable: UIViewRepresentable {
                 player?.updateViewSize(size)
             }
         }
-        player.mediaPlayer.drawable = view
+        player.attachDrawable(view)
         return view
     }
 

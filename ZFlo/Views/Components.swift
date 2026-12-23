@@ -227,7 +227,12 @@ struct VideoCard: View {
             } label: {
                 Label("加入播放列表", systemImage: "text.badge.plus")
             }
-            if video.isSource, let url = video.networkUrl ?? Optional(video.path) {
+            if video.isSource, video.isDash {
+                Button {} label: {
+                    Label("DASH 暂不支持下载", systemImage: "exclamationmark.triangle")
+                }
+                .disabled(true)
+            } else if video.isSource, let url = video.networkUrl ?? Optional(video.path) {
                 Button {
                     if video.isHls {
                         DownloadService.shared.addHLS(url: url, name: video.name + ".ts",
@@ -489,8 +494,10 @@ struct PlaylistPickerView: View {
                     let now = Date().timeIntervalSince1970
                     let playlist = Playlist(id: UUID().uuidString, name: name, createdAt: now, updatedAt: now)
                     Database.shared.upsertPlaylist(playlist)
+                    Database.shared.addPlaylistItem(playlistId: playlist.id, videoPath: video.path)
                     newName = ""
-                    reload()
+                    // 新建后直接加入当前视频并关闭弹窗
+                    dismiss()
                 }
                 Button("取消", role: .cancel) {}
             }

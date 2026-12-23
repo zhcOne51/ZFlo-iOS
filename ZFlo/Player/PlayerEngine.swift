@@ -177,14 +177,28 @@ final class PlayerEngine: NSObject, ObservableObject {
             replay()
             return
         }
-        if mediaPlayer.isPlaying {
+        // 打开/缓冲中 mediaPlayer.isPlaying 还是 false：此时点暂停应该是中止加载，
+        // 不能再调 mediaPlayer.play()（否则看起来点了没反应）
+        if isBuffering || isStarting || mediaPlayer.isPlaying || mediaPlayer.willPlay {
             mediaPlayer.pause()
+            isPlaying = false
+            isBuffering = false
+            isStarting = false
+            invalidateWatchdog()
         } else {
             mediaPlayer.play()
         }
     }
 
-    func pause() { mediaPlayer.pause() }
+    func pause() {
+        mediaPlayer.pause()
+        if isBuffering {
+            isBuffering = false
+            isPlaying = false
+            isStarting = false
+            invalidateWatchdog()
+        }
+    }
 
     func resume() {
         if isEnded || mediaPlayer.state == .ended {
@@ -212,6 +226,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         target = min(target, Double(Int32.max - 1000) / 1000.0)
         guard target.isFinite else { return }
 
+        // 暂停时 seek 也要清掉恢复播放后的额外跳动
         pendingSeek = PendingSeek(target: target, from: currentTime, issuedAt: Date(), retries: 0)
         isEnded = false
         setCurrentTime(target)
@@ -504,9 +519,9 @@ final class PlayerEngine: NSObject, ObservableObject {
             } else if !mediaPlayer.isPlaying && !isEnded {
                 // 暂停时 VLC 不推进时间：保持目标值，等恢复播放后再对齐
                 setCurrentTime(pending.target)
-            } else if Date().timeIntervalSince(pending.issuedAt) > Self.settleTimeout {
+            } else if Date().timeIntervalSince(pending.issuedAt) > 1.6 {
                 if pending.retries < 1 {
-                    // VLC 偶尔会吞掉一次 seek（尤其网络流缓冲期），补发一次
+                    // VLC 偶尔会吞掉一次 seek（网络流缓冲期），快速补发一次（1.6s 而非 2.5s）
                     var retry = pending
                     retry.retries += 1
                     retry.issuedAt = Date()
@@ -514,7 +529,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                     mediaPlayer.time = makeVLCTime(retry.target)
                     setCurrentTime(retry.target)
                 } else {
-                    // 多次仍不到位（直播/不可 seek 流）：接受 VLC 实际位置
+                    // 仍不到位：接受 VLC 实际位置，绝不把进度条钉在假目标值上
                     pendingSeek = nil
                     setCurrentTime(vlcTime)
                 }
@@ -530,6 +545,34 @@ final class PlayerEngine: NSObject, ObservableObject {
         if length.isFinite, length > 0, abs(length - duration) > 0.2 {
             duration = length
         }
+    }
+
+    /// 保持 drawable 引用：用于窗口重新展开/回前台后刷新画面输出尺寸
+    private weak var drawableView: UIView?
+
+    func currentDrawableView() -> UIView? {
+        if let v = drawableView { return v }
+        return mediaPlayer.drawable as? UIView
+    }
+
+    func attachDrawable(_ view: UIView) {
+        drawableView = view
+        if (mediaPlayer.drawable as? UIView) !== view {
+            mediaPlayer.drawable = view
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshDrawable()
+        }
+    }
+
+    /// 触发 VLC 重新布局视频输出（不改变播放进度）
+    func refreshDrawable() {
+        guard let view = drawableView else { return }
+        if (mediaPlayer.drawable as? UIView) !== view {
+            mediaPlayer.drawable = view
+        }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
     }
 
     private func setCurrentTime(_ value: Double) {
@@ -597,16 +640,24 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
                 seek(to: target)
             }
         case .paused:
-            if !isStarting { isPlaying = false }
+            // 用户主动暂停时必须立即同步 UI，不能被 isStarting 吞掉
+            if !isStarting || isBuffering == false {
+                isPlaying = false
+                isBuffering = false
+            }
+            if isBuffering {
+                isBuffering = false
+                isPlaying = false
+            }
         case .stopped:
-            if isStarting { return }
             isPlaying = false
             isBuffering = false
+            isStarting = false
             pendingSeek = nil
         case .ended:
-            if isStarting { return }
             isPlaying = false
             isBuffering = false
+            isStarting = false
             isEnded = true
             pendingSeek = nil
             saveProgress()

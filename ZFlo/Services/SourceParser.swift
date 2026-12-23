@@ -338,7 +338,7 @@ enum SourceParser {
             }
             if line.hasPrefix("#") { continue }
             // 从行内切出地址
-            guard let urlMatch = line.range(of: #"((?:https?|rtmp|rtmps|rtp|rtsp|udp):\/\/\S+)"#, options: [.regularExpression, .caseInsensitive]) else { continue }
+            guard let urlMatch = line.range(of: #"((?:https?|rtmp|rtmps|rtp|rtsp|udp):\/\/[^\s|,;"'<>]+)"#, options: [.regularExpression, .caseInsensitive]) else { continue }
             var url = normalizeEmbeddedURL(String(line[urlMatch]))
             url = url.replacingOccurrences(of: #"[),;|"'<>]+$"#, with: "", options: .regularExpression)
             guard isChannelUrl(url) else { continue }
@@ -689,7 +689,6 @@ enum SourceParser {
                 let type = asInt(site["type"]) ?? -1
                 if type == 3 { continue }
                 if isSpider(api) { continue }
-                if let searchable = asInt(site["searchable"]), searchable == 0 { continue }
                 let importable = type == 1 || (type < 0 && isCMSAPI(api))
                 guard importable else { continue }
                 out.append(SourceCandidate(

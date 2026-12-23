@@ -405,6 +405,8 @@ struct LibraryView: View {
                     if failed > 0 {
                         errorText = "\(failed) 个文件复制失败"
                     }
+                    // 导入文件自动切到「全部」，否则停在「最近」用户看不到刚导入的视频
+                    if !imported.isEmpty { segment = .all }
                     reload()
                 }
             }
@@ -430,6 +432,7 @@ struct LibraryView: View {
                     if !failedNames.isEmpty {
                         errorText = "无法读取文件夹：\(failedNames.joined(separator: "、"))"
                     }
+                    segment = .folders
                     reload()
                 }
             }
@@ -521,6 +524,7 @@ struct ContinueCard: View {
 
 struct FolderDetailView: View {
     @EnvironmentObject var appState: AppState
+    @Environment(\.dismiss) private var dismiss
     let path: String
     let name: String
     let folderID: String?
@@ -592,6 +596,8 @@ struct FolderDetailView: View {
                     Menu {
                         Button(role: .destructive) {
                             VideoLibraryService.shared.removeFolder(id: folderID)
+                            // 移除后书签失效，立刻返回上级
+                            dismiss()
                         } label: {
                             Label("移除文件夹", systemImage: "folder.badge.minus")
                         }

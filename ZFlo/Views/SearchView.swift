@@ -25,11 +25,9 @@ struct SearchView: View {
     /// 程序设置 query（点历史/建议/清除）时跳过一次 onChange，避免把刚发起的搜索取消
     @State private var suppressQueryChange = false
     @State private var pickerVideo: VideoFile?
-    @State private var didAutoFocus = false
     @State private var scrollPosition = ScrollPosition(edge: .top)
     @State private var currentScrollY: CGFloat = 0
     @State private var savedScrollY: CGFloat?
-    @FocusState private var fieldFocused: Bool
 
     enum SearchMode: String, CaseIterable {
         case all = "全部"
@@ -51,41 +49,52 @@ struct SearchView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if submitted {
-                resultsPane
-            } else {
-                panelPane
+        NavigationStack {
+            VStack(spacing: 0) {
+                if submitted {
+                    resultsPane
+                } else {
+                    panelPane
+                }
             }
-        }
-        .background(Color.background.ignoresSafeArea())
-        .onAppear {
-            history = Database.shared.searchHistory()
-            guard !didAutoFocus else { return }
-            didAutoFocus = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                if appState.currentTab == .search && !appState.isPlayerPresented {
-                    fieldFocused = true
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.background)
+            .navigationTitle("搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query,
+                        placement: .automatic,
+                        prompt: "搜索本地视频与所有片源…")
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .onSubmit(of: .search) { runSearch() }
+            .onChange(of: query) { _, _ in onQueryChange() }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        closeSearch()
+                    } label: {
+                        Label("返回", systemImage: "chevron.left")
+                    }
                 }
             }
         }
+        .background(Color.background)
+        .onAppear {
+            history = Database.shared.searchHistory()
+        }
         .onDisappear {
-            // 被全屏播放器盖住时也会触发 onDisappear：此时搜索页仍然打开，不能清状态
+            // 被独立播放器窗口盖住时不会销毁本视图；真正离开搜索 Tab 时停止任务
             if appState.currentTab != .search {
                 suggestTask?.cancel()
                 searchTask?.cancel()
                 searchSeq += 1
-                fieldFocused = false
             }
         }
         .onChange(of: appState.currentTab) { _, tab in
             if tab != .search {
-                fieldFocused = false
-                // 切到其他 Tab：保存偏移（滚动视图可能没被卸载），回来也能恢复
                 savedScrollY = currentScrollY
                 suggestTask?.cancel()
-            } else if let y = savedScrollY, !appState.isPlayerPresented {
+            } else if let y = savedScrollY {
                 savedScrollY = nil
                 DispatchQueue.main.async {
                     scrollPosition.scrollTo(y: y)
@@ -95,7 +104,6 @@ struct SearchView: View {
         .onChange(of: appState.isPlayerPresented) { _, presented in
             if presented {
                 if savedScrollY == nil { savedScrollY = currentScrollY }
-                fieldFocused = false
                 dismissKeyboard()
             } else if let y = savedScrollY {
                 savedScrollY = nil
@@ -112,67 +120,12 @@ struct SearchView: View {
         .sheet(item: $pickerVideo) { video in
             SourcePickerSheet(video: video) { picked in
                 pickerVideo = nil
-                // 等选源 sheet 收起后再弹全屏播放器，避免两个 presentation 撞车
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                // 播放器走独立窗口，不再与 sheet 的 fullScreenCover 撞车；这里只是避免一闪而过
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     play(picked)
                 }
             }
         }
-    }
-
-    // MARK: - 顶栏（返回 + 搜索框 + 搜索按钮）
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Button {
-                closeSearch()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .semibold))
-            }
-            .buttonStyle(.glass)
-            .accessibilityLabel("返回")
-
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15))
-                    .foregroundColor(.textTertiary)
-
-                TextField("搜索视频、片源…", text: $query)
-                    .font(.system(size: 15))
-                    .foregroundColor(.textPrimary)
-                    .focused($fieldFocused)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.search)
-                    .onChange(of: query) { _, _ in onQueryChange() }
-                    .onSubmit { runSearch() }
-
-                if !query.isEmpty {
-                    Button {
-                        clearQuery()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundColor(.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除")
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 40)
-            .background(Color.surfaceElevated, in: Capsule())
-
-            Button("搜索") { runSearch() }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(query.trimmingCharacters(in: .whitespaces).isEmpty ? .textTertiary : .accent)
-                .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
-                .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
     }
 
     // MARK: - 面板层（历史 / 建议）
@@ -436,7 +389,6 @@ struct SearchView: View {
         results = []
         Database.shared.addSearchHistory(q)
         history = Database.shared.searchHistory()
-        fieldFocused = false
         dismissKeyboard()
         scrollPosition.scrollTo(edge: .top)
         currentScrollY = 0
@@ -509,7 +461,6 @@ struct SearchView: View {
         results = []
         onlineLoading = false
         suggestions = []
-        fieldFocused = true
         scrollPosition.scrollTo(edge: .top)
         currentScrollY = 0
     }
@@ -525,7 +476,6 @@ struct SearchView: View {
 
     private func play(_ video: VideoFile) {
         savedScrollY = currentScrollY
-        fieldFocused = false
         dismissKeyboard()
 
         // 队列用整个媒体库 + 本次在线搜索结果，保证自动连播能跨集
@@ -540,7 +490,6 @@ struct SearchView: View {
     }
 
     private func closeSearch() {
-        fieldFocused = false
         dismissKeyboard()
         suggestTask?.cancel()
         searchTask?.cancel()

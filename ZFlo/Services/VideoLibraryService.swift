@@ -4,7 +4,7 @@ import Foundation
 final class VideoLibraryService {
     static let shared = VideoLibraryService()
 
-    static let videoExtensions: Set<String> = [".mp4", ".avi", ".mkv", ".mov", ".ts", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".3gp", ".rmvb", ".rm"]
+    static let videoExtensions: Set<String> = [".mp4", ".avi", ".mkv", ".mov", ".ts", ".m2ts", ".mts", ".vob", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".3gp", ".3g2", ".rmvb", ".rm", ".asf", ".ogv", ".divx"]
     static let subtitleExtensions: Set<String> = [".srt", ".ass", ".ssa", ".vtt", ".sub"]
 
     private init() {}

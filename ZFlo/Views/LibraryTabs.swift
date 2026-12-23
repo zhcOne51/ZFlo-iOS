@@ -239,6 +239,17 @@ struct FavoritesView: View {
             } else {
                 networkUrl = nil
             }
+            if networkUrl == nil, fav.path.hasPrefix("/"), FileManager.default.fileExists(atPath: fav.path) {
+                let ext = URL(fileURLWithPath: fav.path).pathExtension
+                let fallback = VideoFile(
+                    id: fav.path, name: fav.name, path: fav.path, size: 0,
+                    extension: ext.isEmpty ? "" : "." + ext,
+                    folderPath: (fav.path as NSString).deletingLastPathComponent,
+                    duration: fav.duration
+                )
+                appState.play(video: fallback, queue: [fallback])
+                return
+            }
             guard let networkUrl else { return }
             // 合成 path = "源ID:URL"；在线搜索结果不在库里，但源本身在库里，
             // 取回 Referer/UA，避免防盗链源收藏后播放 403。

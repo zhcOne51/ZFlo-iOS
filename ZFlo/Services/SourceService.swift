@@ -298,12 +298,13 @@ final class SourceService {
         updated.updatedAt = now
         Database.shared.upsertSource(updated)
 
-        // 直接媒体地址（mp4/m3u8/mpd/flv/ts…）不需要抓正文，直接作为单条源条目
+        // 直接媒体地址不需要抓正文；.m3u8 可能是多频道 IPTV 列表，必须抓正文区分
         let directKind = SourceParser.inferMediaUrlKind(source.url)
         if !SourceParser.isCollectorUrl(source.url),
            directKind.ext != "http",
            directKind.ext != ".txt",
-           directKind.ext != ".m3u" {
+           directKind.ext != ".m3u",
+           directKind.ext != ".m3u8" {
             guard Database.shared.source(id: source.id) != nil else {
                 return missingSourceResult(source.id)
             }
@@ -417,7 +418,8 @@ final class SourceService {
                 let kind = SourceParser.inferMediaUrlKind(url)
                 return kind.isHls || kind.isDash || kind.ext != "http"
             }
-            if (!entries.isEmpty && !hasPlayableURL) || entries.isEmpty,
+            // 只有整页都没有可播放直链时才走详情降级，绝不把整页条目替换成第一部的分集
+            if entries.isEmpty,
                let json = initialJson, let vodId = firstVodId(json) {
                 let detailEntries = await fetchDetailEntries(source: source, vodId: vodId)
                 if !detailEntries.isEmpty { entries = detailEntries }
@@ -771,7 +773,7 @@ final class SourceService {
             guard let body = try? await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout),
                   let json = SourceParser.jsonObject(from: body) else { return [] }
             let entries = SourceParser.parseVodJsonObject(json, source: source)
-            if !entries.isEmpty { return entries }
+            if !entries.isEmpty { return await resolveSearchEntries(entries) }
             // 部分源 ac=detail 不支持 wd，回退 videolist
             return await searchWithAc(source: source, query: trimmed, ac: "videolist")
         }
@@ -796,7 +798,46 @@ final class SourceService {
         guard let requestUrl = components.url?.absoluteString else { return [] }
         guard let body = try? await http.text(url: requestUrl, headers: source.headers, timeout: Self.requestTimeout),
               let json = SourceParser.jsonObject(from: body) else { return [] }
-        return SourceParser.parseVodJsonObject(json, source: source)
+        let entries = SourceParser.parseVodJsonObject(json, source: source)
+        return entries.isEmpty ? entries : await resolveSearchEntries(entries)
+    }
+
+    /// 在线搜索结果里指向 HTML 播放页/中转页的条目，并发解析真实 m3u8/mp4；直链原样保留
+    private func resolveSearchEntries(_ entries: [VideoFile]) async -> [VideoFile] {
+        let isWebPage: (VideoFile) -> Bool = { item in
+            let kind = SourceParser.inferMediaUrlKind(item.networkUrl ?? "")
+            return !kind.isHls && !kind.isDash && kind.ext == "http"
+        }
+        let webEntries = Array(entries.filter(isWebPage).prefix(12))
+        guard !webEntries.isEmpty else { return entries }
+        let groups = await mapConcurrent(webEntries, limit: 4) { item -> (String, [VideoFile]) in
+            guard let pageUrl = item.networkUrl else { return (item.id, [item]) }
+            let info = await VideoExtractorService.shared.extractFromUrl(pageUrl)
+            let videos = info.videos
+            if videos.isEmpty { return (item.id, [item]) }
+            let mapped = videos.prefix(4).enumerated().map { idx, v -> VideoFile in
+                var copy = item
+                copy.id = "\(item.id)#\(idx)"
+                copy.path = "\(item.sourceId ?? "src"):\(item.id)#\(idx)"
+                copy.networkUrl = v.url
+                let kind = SourceParser.inferMediaUrlKind(v.url)
+                copy.extension = kind.ext
+                copy.isHls = kind.isHls
+                copy.isDash = kind.isDash
+                copy.referer = v.headers["Referer"] ?? item.referer
+                copy.userAgent = v.headers["User-Agent"] ?? item.userAgent
+                if videos.count > 1 { copy.name = "\(item.name) · \(v.quality ?? "线路\(idx + 1)")" }
+                return copy
+            }
+            return (item.id, mapped)
+        }
+        let mapDict = Dictionary(uniqueKeysWithValues: groups.map { ($0.0, $0.1) })
+        var out: [VideoFile] = []
+        for item in entries {
+            if let resolved = mapDict[item.id] { out.append(contentsOf: resolved) }
+            else { out.append(item) }
+        }
+        return out
     }
 
     // MARK: - 删除 / 编辑 / 批量刷新

@@ -875,6 +875,7 @@ struct SourceDetailView: View {
                             SourceEntryRow(video: video)
                         }
                         .swipeActions(edge: .trailing) {
+                            if !video.isDash {
                             Button {
                                 let url = video.networkUrl ?? video.path
                                 if video.isHls {
@@ -892,6 +893,7 @@ struct SourceDetailView: View {
                                 }
                             } label: {
                                 Label("下载", systemImage: "arrow.down.circle")
+                            }
                             }
                         }
                     }

@@ -113,7 +113,6 @@ struct ParserResultView: View {
     @State private var videos: [VideoExtractorService.ExtractedVideo] = []
     @State private var error: String?
     @State private var loading = true
-    @State private var player: PlayerPresentation?
 
     var body: some View {
         NavigationStack {
@@ -186,9 +185,6 @@ struct ParserResultView: View {
             .task {
                 if videos.isEmpty, error == nil { await parse() }
             }
-            .fullScreenCover(item: $player) { presentation in
-                PlayerView(presentation: presentation, closeOnDisappear: true)
-            }
         }
     }
 
@@ -228,9 +224,11 @@ struct ParserResultView: View {
             userAgent: video.headers["User-Agent"],
             createdAt: Date().timeIntervalSince1970
         )
-        // 避免底部 mini 播放器与解析播放同时出声
-        appState.closePlayer()
-        player = PlayerPresentation(video: vf, queue: [vf])
+        // 统一走全局播放器会话：收起为 mini 后仍在底部 mini 条继续播放
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            appState.play(video: vf, queue: [vf])
+        }
     }
 
     private func icon(for type: String) -> String {

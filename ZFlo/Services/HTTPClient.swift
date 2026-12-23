@@ -52,7 +52,8 @@ final class HTTPClient {
         guard d.bool(forKey: "zflo.sourceProxyEnabled") else { return "off" }
         let type = d.string(forKey: "zflo.sourceProxyType") ?? "http"
         let host = d.string(forKey: "zflo.sourceProxyHost") ?? ""
-        let port = d.integer(forKey: "zflo.sourceProxyPort")
+        let rawPort = d.integer(forKey: "zflo.sourceProxyPort")
+        let port = rawPort > 0 ? rawPort : 7890
         let user = d.string(forKey: "zflo.sourceProxyUser") ?? ""
         let pass = d.string(forKey: "zflo.sourceProxyPass") ?? ""
         return "\(type)|\(host)|\(port)|\(user)|\(pass)"
@@ -63,7 +64,8 @@ final class HTTPClient {
         guard d.bool(forKey: "zflo.sourceProxyEnabled") else { return nil }
         let type = (d.string(forKey: "zflo.sourceProxyType") ?? "http").lowercased()
         let host = (d.string(forKey: "zflo.sourceProxyHost") ?? "").trimmingCharacters(in: .whitespaces)
-        let port = d.integer(forKey: "zflo.sourceProxyPort")
+        let rawPort = d.integer(forKey: "zflo.sourceProxyPort")
+        let port = rawPort > 0 ? rawPort : 7890
         guard !host.isEmpty, port > 0, port <= 65535 else { return nil }
         let user = d.string(forKey: "zflo.sourceProxyUser") ?? ""
         let pass = d.string(forKey: "zflo.sourceProxyPass") ?? ""

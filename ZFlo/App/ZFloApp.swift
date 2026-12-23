@@ -4,7 +4,7 @@ import UIKit
 @main
 struct ZFloApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var appState = AppState()
+    @StateObject private var appState = AppState.shared
 
     var body: some Scene {
         WindowGroup {
@@ -19,36 +19,66 @@ struct ZFloApp: App {
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // 沙盒目录初始化 + 媒体库目录
         FileSystem.setup()
-        // 数据库迁移
         try? Database.shared.migrate()
-        // 音频会话：后台播放
         NowPlayingBridge.shared.setupAudioSession()
         return true
+    }
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        // 播放器窗口可见时允许横屏；其余时间（含 mini 条）锁定竖屏，避免底栏挤压变形
+        if PlayerWindowController.shared.isVisible {
+            return .allButUpsideDown
+        }
+        return .portrait
     }
 }
 
 final class AppState: ObservableObject {
-    @Published var currentTab: Tab = .library
+    static let shared = AppState()
+
+    @Published var currentTab: AppTab = .library
     /// 当前播放会话；收起全屏后仍保留，供底部 mini 播放条使用
     @Published var player: PlayerPresentation?
-    /// 全屏播放器是否展示中（与 player 分离，才能实现「收起为 mini 而不销毁」）
+    /// 全屏播放器窗口当前是否可见（由 PlayerWindowController 回调驱动，不会被卡死）
     @Published var isPlayerPresented = false
+    /// 上一个非搜索 Tab（进入搜索时记录，供搜索页返回使用；内存态即可）
+    var previousTab: AppTab = .library
+    private var visibilityObserver: NSObjectProtocol?
 
-    /// 统一的播放入口：各页面不再各自 new PlayerPresentation / 拼队列
+    init() {
+        visibilityObserver = NotificationCenter.default.addObserver(
+            forName: .zfloPlayerWindowVisibilityChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.isPlayerPresented = PlayerWindowController.shared.isVisible
+        }
+    }
+
+    deinit {
+        if let visibilityObserver {
+            NotificationCenter.default.removeObserver(visibilityObserver)
+        }
+    }
+
+    // MARK: - 播放会话管理
+
     func play(video: VideoFile, queue: [VideoFile]) {
-        // 同一个视频正在播放（例如从 mini 条或再次点同一项）：直接展开，保留进度
+        // 同一个视频正在播放：直接展开，保留进度
         if let existing = player, !existing.isClosed, existing.currentVideo.id == video.id {
-            isPlayerPresented = true
+            PlayerWindowController.shared.show(session: existing)
             return
         }
         if let old = player {
             old.close()
         }
         let items = queue.isEmpty ? [video] : queue
-        player = PlayerPresentation(video: video, queue: items)
-        isPlayerPresented = true
+        let session = PlayerPresentation(video: video, queue: items)
+        player = session
+        // 先关闭可能盖在上面的工具 sheet（不关闭非 sheet 视图），再展示独立播放窗口
+        PlayerWindowController.shared.show(session: session)
     }
 
     func play(video: VideoFile, in videos: [VideoFile]) {
@@ -56,41 +86,34 @@ final class AppState: ObservableObject {
         play(video: video, queue: queue.isEmpty ? [video] : queue)
     }
 
-    /// 全屏播放器收起到底部 mini 条（继续播放）
+    /// 收起为底部 mini 条：只隐藏播放器窗口，继续播放
     func minimizePlayer() {
-        guard let player else { return }
-        player.handleMinimize()
-        isPlayerPresented = false
+        guard let session = player, !session.isClosed else { return }
+        session.handleMinimize()
+        PlayerWindowController.shared.hide()
     }
 
-    /// 从 mini 条重新展开全屏播放器
+    /// 从 mini 条重新展开同一个播放器窗口（同一 drawable，不黑屏）
     func openPlayer() {
-        guard player != nil, !(player?.isClosed ?? true) else { return }
-        isPlayerPresented = true
+        guard let session = player, !session.isClosed else { return }
+        PlayerWindowController.shared.show(session: session)
     }
 
-    /// 彻底停止并关闭播放会话
     func closePlayer() {
-        guard let current = player else {
-            isPlayerPresented = false
-            return
-        }
-        current.close()
+        PlayerWindowController.shared.close()
+        let current = player
         isPlayerPresented = false
-        // 等 fullScreenCover 收起动画完成后再释放，避免收起过程中内容变成空视图
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-            if self?.player === current {
-                self?.player = nil
-            }
-        }
+        current?.close()
+        player = nil
     }
 
     func openSearch() {
+        if currentTab != .search { previousTab = currentTab }
         currentTab = .search
     }
 }
 
-enum Tab: String, CaseIterable, Identifiable {
+enum AppTab: String, CaseIterable, Identifiable {
     case library = "媒体库"
     case sources = "片源"
     case playlists = "列表"
