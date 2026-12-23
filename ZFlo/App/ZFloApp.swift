@@ -35,8 +35,6 @@ final class AppState: ObservableObject {
     @Published var player: PlayerPresentation?
     /// 全屏播放器是否展示中（与 player 分离，才能实现「收起为 mini 而不销毁」）
     @Published var isPlayerPresented = false
-    /// 搜索独立页面是否展示中
-    @Published var isSearchPresented = false
 
     /// 统一的播放入口：各页面不再各自 new PlayerPresentation / 拼队列
     func play(video: VideoFile, queue: [VideoFile]) {
@@ -88,11 +86,7 @@ final class AppState: ObservableObject {
     }
 
     func openSearch() {
-        isSearchPresented = true
-    }
-
-    func closeSearch() {
-        isSearchPresented = false
+        currentTab = .search
     }
 }
 
@@ -102,6 +96,7 @@ enum Tab: String, CaseIterable, Identifiable {
     case playlists = "列表"
     case favorites = "收藏"
     case stats = "统计"
+    case search = "搜索"
 
     var id: String { rawValue }
 
@@ -112,6 +107,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .playlists: return "list.bullet.rectangle"
         case .favorites: return "star"
         case .stats: return "chart.bar"
+        case .search: return "magnifyingglass"
         }
     }
 }

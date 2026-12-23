@@ -6,6 +6,8 @@ import UIKit
 /// 从搜索结果点视频播放时本页保持挂载；退出播放器后回到原来的搜索词、结果与滚动位置。
 struct SearchView: View {
     @EnvironmentObject var appState: AppState
+    /// 返回动作：搜索作为右下角独立 Tab 呈现时，由 SearchPageView 注入切回上一个 Tab
+    var onBack: (() -> Void)? = nil
 
     @State private var query = ""
     @State private var submitted = false
@@ -58,43 +60,36 @@ struct SearchView: View {
             }
         }
         .background(Color.background.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let player = appState.player,
-               player.isMiniVisible,
-               !appState.isPlayerPresented,
-               !player.isClosed {
-                MiniPlayerBar(
-                    player: player,
-                    onOpen: { appState.openPlayer() },
-                    onClose: { appState.closePlayer() }
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 6)
-            }
-        }
         .onAppear {
             history = Database.shared.searchHistory()
             guard !didAutoFocus else { return }
             didAutoFocus = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                if appState.isSearchPresented && !appState.isPlayerPresented {
+                if appState.currentTab == .search && !appState.isPlayerPresented {
                     fieldFocused = true
                 }
             }
         }
         .onDisappear {
             // 被全屏播放器盖住时也会触发 onDisappear：此时搜索页仍然打开，不能清状态
-            if !appState.isSearchPresented {
+            if appState.currentTab != .search {
                 suggestTask?.cancel()
                 searchTask?.cancel()
                 searchSeq += 1
                 fieldFocused = false
             }
         }
-        .onChange(of: appState.isSearchPresented) { _, presented in
-            if !presented {
+        .onChange(of: appState.currentTab) { _, tab in
+            if tab != .search {
                 fieldFocused = false
+                // 切到其他 Tab：保存偏移（滚动视图可能没被卸载），回来也能恢复
+                savedScrollY = currentScrollY
                 suggestTask?.cancel()
+            } else if let y = savedScrollY, !appState.isPlayerPresented {
+                savedScrollY = nil
+                DispatchQueue.main.async {
+                    scrollPosition.scrollTo(y: y)
+                }
             }
         }
         .onChange(of: appState.isPlayerPresented) { _, presented in
@@ -134,11 +129,8 @@ struct SearchView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.textPrimary)
-                    .frame(width: 38, height: 38)
-                    .glassEffect(.regular.interactive(), in: .circle)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
             .accessibilityLabel("返回")
 
             HStack(spacing: 8) {
@@ -553,7 +545,11 @@ struct SearchView: View {
         suggestTask?.cancel()
         searchTask?.cancel()
         searchSeq += 1
-        appState.closeSearch()
+        if let onBack {
+            onBack()
+        } else {
+            appState.currentTab = .library
+        }
     }
 
     private func dismissKeyboard() {

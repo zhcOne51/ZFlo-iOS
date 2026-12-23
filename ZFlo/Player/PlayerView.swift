@@ -7,17 +7,16 @@ import VLCKit
 #endif
 import AVFoundation
 
-/// 全屏播放器
-/// 顶栏：收起（mini 播放条）+ 标题 + 收藏 + 工具
-/// 底栏：进度条（当前/总时长）+ 上一集/快退10秒/播放/快进10秒/下一集 + 倍速
-/// 手势：单击显隐 / 双击左右±10s / 横滑 seek / 竖滑左音量右亮度
-/// 工具：原生 sheet（音量/静音/画面比例/截图/音轨/字幕/播放列表/停止播放）
+/// 全屏播放器（iOS 26 原生 Liquid Glass 按钮 + UIKit 手势层，手势绝不抢按钮点击）
+/// 顶栏：∨ 收起为 mini（后台继续播） · 标题 · 收藏 · ⋯ 播放设置 · × 停止并退出
+/// 底栏：进度条（拖动预览）+ 时间/时长；上一集 · 快退10s · 播放/暂停 · 快进10s · 下一集 · 倍速
 struct PlayerView: View {
     @ObservedObject var presentation: PlayerPresentation
     var closeOnDisappear: Bool = false
     var onMinimize: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var appState: AppState
     @ObservedObject private var favorites = FavoriteService.shared
 
     @State private var controlsVisible = true
@@ -41,33 +40,55 @@ struct PlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // VLC 视频层
             VLCVideoViewRepresentable(player: presentation.engine)
                 .ignoresSafeArea()
 
-            // 透明手势层：必须盖在 VLC 的 UIView 上，否则播放后点击会被吞掉
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .gesture(tapGesture)
-                .gesture(dragGesture)
+            // UIKit 手势层：盖在视频上、控制层下方；触摸落在按钮(UIControl)上时直接放行
+            // UIKit 手势层：盖在视频上、控制层下方；触摸落在按钮(UIControl)上时直接放行
+            PlayerGestureOverlay(
+                onSingleTap: {
+                    toggleControls()
+                },
+                onDoubleTap: { location in
+                    handleDoubleTap(at: location)
+                },
+                onPanBegin: { location in
+                    handlePanBegin(at: location)
+                },
+                onPanChange: { translation, location in
+                    handlePanChange(translation: translation, at: location)
+                },
+                onPanEnd: {
+                    handlePanEnd()
+                }
+            )
+            .ignoresSafeArea()
 
-            // 控制隐藏且暂停时的居中播放/重播按钮（控制可见时底栏已有播放键，避免重复）
-            if showCenterPlay {
-                centerPlayButton
+            // 暂停且隐藏控制栏时提供居中大播放键
+            if !presentation.isPlaying && !presentation.engine.isBuffering
+                && presentation.engine.errorMessage == nil && !controlsVisible {
+                Button {
+                    presentation.toggle()
+                    showControlsTemporarily()
+                } label: {
+                    Image(systemName: presentation.engine.isEnded ? "arrow.counterclockwise" : "play.fill")
+                        .font(.system(size: 28, weight: .bold))
+                        .frame(width: 72, height: 72)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("继续播放")
             }
 
             if let hud {
                 hudView(hud)
             }
 
-            // 加载态（对齐 .p-loading）
             if presentation.engine.isBuffering && presentation.engine.errorMessage == nil {
                 loadingView
             }
 
-            // 错误态
             if let err = presentation.engine.errorMessage {
                 errorView(err)
             }
@@ -76,19 +97,18 @@ struct PlayerView: View {
             if controlsVisible {
                 VStack(spacing: 0) {
                     topBar
-                    Spacer()
+                    Spacer(minLength: 0)
                     bottomBar
                 }
                 .transition(.opacity)
+                .allowsHitTesting(true)
             }
 
-            // 倍速菜单
             if speedMenuOpen {
                 speedMenuOverlay
             }
         }
         .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
         .onAppear {
             initialBrightness = UIScreen.main.brightness
             presentation.startPlayback()
@@ -114,18 +134,19 @@ struct PlayerView: View {
             if dragging { cancelAutoHide() } else { scheduleAutoHide() }
         }
         .sheet(isPresented: $showingTools) {
-            PlayerToolsSheet(presentation: presentation, onClosePlayback: {
-                closePlayer()
-            })
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            .preferredColorScheme(.dark)
+            PlayerToolsSheet(presentation: presentation)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(.dark)
         }
         .onDisappear {
             cancelAutoHide()
             cancelHUD()
-            UIScreen.main.brightness = initialBrightness
-            UIApplication.shared.isIdleTimerDisabled = false
+            // 只有在真正退出播放器时才恢复系统熄屏与亮度（切换会话/展开新全屏时保持）
+            if !appState.isPlayerPresented || presentation.isClosed {
+                UIApplication.shared.isIdleTimerDisabled = false
+                UIScreen.main.brightness = initialBrightness
+            }
             if closeOnDisappear {
                 presentation.close()
             } else if !presentation.isClosed {
@@ -137,35 +158,68 @@ struct PlayerView: View {
     // MARK: - 顶栏
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            glassButton(icon: "chevron.down", size: 36, fontSize: 15, label: "收起") {
+        HStack(spacing: 10) {
+            // ∨ 收起为 mini 播放条：后台继续播放，点底部 mini 条再展开
+            Button {
                 minimizePlayer()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 16, weight: .bold))
+                    .frame(width: 24, height: 24)
             }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("收起为小窗播放")
+
             Text(presentation.title)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 4)
-            glassButton(
-                icon: favorites.isFavorite(presentation.currentVideo) ? "star.fill" : "star",
-                size: 36,
-                fontSize: 15,
-                tint: favorites.isFavorite(presentation.currentVideo) ? .favorite : .white,
-                label: "收藏"
-            ) {
+
+            let fav = favorites.isFavorite(presentation.currentVideo)
+            Button {
                 toggleFavorite()
+            } label: {
+                Image(systemName: fav ? "star.fill" : "star")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(fav ? Color.favorite : Color.white)
+                    .frame(width: 24, height: 24)
             }
-            glassButton(icon: "ellipsis", size: 36, fontSize: 16, label: "更多") {
-                withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel(fav ? "取消收藏" : "收藏")
+
+            Button {
+                speedMenuOpen = false
                 showingTools = true
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .bold))
+                    .frame(width: 24, height: 24)
             }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("播放设置")
+
+            // × 停止并彻底退出播放器（关闭 mini 条）
+            Button {
+                closePlayer()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .bold))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("停止并退出播放")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.top, 8)
-        .padding(.bottom, 28)
+        .padding(.bottom, 24)
         .background(
-            LinearGradient(colors: [Color.black.opacity(0.55), .clear],
+            LinearGradient(colors: [Color.black.opacity(0.6), .clear],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
         )
@@ -182,86 +236,86 @@ struct PlayerView: View {
                     presentation.seek(to: target)
                     showHUD(icon: "arrow.left.and.right",
                             text: "\(timeText(target)) / \(Formatters.duration(presentation.engine.duration))",
-                            duration: 0.7)
+                            duration: 0.8)
                 },
                 onScrubbingChanged: { value in
                     scrubbing = value
                 }
             )
 
-            ZStack {
-                HStack(spacing: 6) {
-                    if presentation.queue.count > 1 {
-                        glassButton(icon: "backward.end.fill", size: 34, fontSize: 14, label: "上一集") {
-                            presentation.previousOrRestart()
-                            scheduleAutoHide()
-                        }
-                    }
-                    glassButton(icon: "gobackward.10", size: 38, fontSize: 18, label: "快退 10 秒") {
-                        seek(by: -10)
-                    }
-                    playPauseButton
-                    glassButton(icon: "goforward.10", size: 38, fontSize: 18, label: "快进 10 秒") {
-                        seek(by: 10)
-                    }
-                    if presentation.queue.count > 1 {
-                        glassButton(icon: "forward.end.fill", size: 34, fontSize: 14, label: "下一集") {
-                            presentation.next()
-                            scheduleAutoHide()
-                        }
+            // 控制按钮行：纯 HStack（不再用 ZStack 叠放导致按钮互相遮挡）
+            HStack(spacing: 10) {
+                if presentation.queue.count > 1 {
+                    glassIcon("backward.end.fill", label: "上一集") {
+                        presentation.previousOrRestart()
+                        scheduleAutoHide()
                     }
                 }
-                HStack {
-                    Spacer()
-                    speedButton
+
+                glassIcon("gobackward.10", label: "快退 10 秒") {
+                    seek(by: -10)
                 }
+
+                // 播放 / 暂停：使用 prominent 玻璃突出主按钮
+                Button {
+                    presentation.toggle()
+                    if presentation.isPlaying {
+                        scheduleAutoHide()
+                    } else {
+                        cancelAutoHide()
+                        withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+                    }
+                } label: {
+                    Image(systemName: playIcon)
+                        .font(.system(size: 22, weight: .bold))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.circle)
+                .tint(Color.accent)
+                .accessibilityLabel(presentation.isPlaying ? "暂停" : (presentation.engine.isEnded ? "重播" : "播放"))
+
+                glassIcon("goforward.10", label: "快进 10 秒") {
+                    seek(by: 10)
+                }
+
+                if presentation.queue.count > 1 {
+                    glassIcon("forward.end.fill", label: "下一集") {
+                        presentation.next()
+                        scheduleAutoHide()
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                // 倍速胶囊按钮
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen.toggle() }
+                } label: {
+                    Text(rateLabel)
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 24)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .accessibilityLabel("播放速度 \(rateLabel)")
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 28)
-        .padding(.bottom, 8)
+        .padding(.top, 24)
+        .padding(.bottom, 10)
         .background(
-            LinearGradient(colors: [.clear, Color.black.opacity(0.78)],
+            LinearGradient(colors: [.clear, Color.black.opacity(0.82)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .bottom)
         )
     }
 
-    private var playPauseButton: some View {
-        Button {
-            presentation.toggle()
-            scheduleAutoHide()
-        } label: {
-            Image(systemName: playIcon)
-                .font(.system(size: 21, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 50, height: 50)
-                .glassEffect(.regular.interactive(), in: .circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(presentation.isPlaying ? "暂停" : (presentation.engine.isEnded ? "重播" : "播放"))
-    }
-
     private var playIcon: String {
         if presentation.engine.isEnded { return "arrow.counterclockwise" }
         return presentation.isPlaying ? "pause.fill" : "play.fill"
-    }
-
-    private var speedButton: some View {
-        Button {
-            withAnimation(.easeOut(duration: 0.15)) {
-                speedMenuOpen.toggle()
-            }
-        } label: {
-            Text(rateLabel)
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .foregroundColor(.white)
-                .frame(minWidth: 46, minHeight: 36)
-                .padding(.horizontal, 4)
-                .glassEffect(.regular.interactive(), in: .capsule)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("播放速度 \(rateLabel)")
     }
 
     private var rateLabel: String {
@@ -272,29 +326,15 @@ struct PlayerView: View {
         rate == floor(rate) ? "\(Int(rate))x" : String(format: "%gx", rate)
     }
 
-    // MARK: - 居中播放 / 重播
-
-    private var showCenterPlay: Bool {
-        !presentation.isPlaying
-            && !presentation.engine.isBuffering
-            && presentation.engine.errorMessage == nil
-            && !controlsVisible
-    }
-
-    private var centerPlayButton: some View {
-        Button {
-            presentation.toggle()
-            withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
-            scheduleAutoHide()
-        } label: {
-            Image(systemName: presentation.engine.isEnded ? "arrow.counterclockwise" : "play.fill")
-                .font(.system(size: 25, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 64, height: 64)
-                .glassEffect(.regular.interactive(), in: .circle)
+    private func glassIcon(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(presentation.engine.isEnded ? "重播" : "播放")
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .accessibilityLabel(label)
     }
 
     // MARK: - 加载 / 错误
@@ -324,15 +364,13 @@ struct PlayerView: View {
                 .multilineTextAlignment(.center)
             HStack(spacing: 12) {
                 Button("重试") { presentation.retry() }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .buttonStyle(.glass)
                 Button("关闭") { closePlayer() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.accent)
+                    .buttonStyle(.glassProminent)
             }
         }
         .padding(24)
-        .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 20))
+        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 20))
         .padding(.horizontal, 24)
     }
 
@@ -348,9 +386,8 @@ struct PlayerView: View {
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .glassEffect(.regular, in: .capsule)
+        .background(Color.black.opacity(0.6), in: Capsule())
         .allowsHitTesting(false)
-        .transition(.opacity)
     }
 
     private func showHUD(icon: String, text: String, duration: Double = 0.8) {
@@ -378,7 +415,6 @@ struct PlayerView: View {
                     withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
                 }
 
-            // 2 列网格：横屏高度只有 ~390pt，8 行竖排会顶出屏幕
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 0), GridItem(.flexible(), spacing: 0)], spacing: 0) {
                 ForEach(speedRates, id: \.self) { rate in
                     let selected = presentation.engine.playbackRate == rate
@@ -387,7 +423,7 @@ struct PlayerView: View {
                         withAnimation(.easeOut(duration: 0.15)) { speedMenuOpen = false }
                         showHUD(icon: "speedometer", text: "倍速 \(rateLabel(for: rate))", duration: 0.7)
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Text(rateLabel(for: rate))
                                 .font(.system(size: 14, weight: selected ? .semibold : .regular))
                             if selected {
@@ -397,94 +433,24 @@ struct PlayerView: View {
                         }
                         .foregroundColor(selected ? .accent : .white)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(selected ? Color.white.opacity(0.08) : Color.clear)
+                        .frame(height: 40)
+                        .background(selected ? Color.white.opacity(0.14) : Color.clear)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .frame(width: 156)
+            .frame(width: 164)
             .padding(.vertical, 6)
-            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            .background(Color(white: 0.12).opacity(0.94), in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.14)))
             .padding(.trailing, 16)
-            .padding(.bottom, 148)
-            .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+            .padding(.bottom, 118)
         }
         .transition(.opacity)
     }
 
-    // MARK: - 手势
-
-    private var tapGesture: some Gesture {
-        SpatialTapGesture(count: 2)
-            .exclusively(before: SpatialTapGesture(count: 1))
-            .onEnded { value in
-                switch value {
-                case .first(let tap):
-                    handleDoubleTap(at: tap.location)
-                case .second:
-                    toggleControls()
-                }
-            }
-    }
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 10)
-            .onChanged { value in
-                if dragAxis == nil {
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    guard abs(dx) > 12 || abs(dy) > 12 else { return }
-                    dragAxis = abs(dx) > abs(dy) * 1.4 ? .horizontal : .vertical
-                    dragStartTime = presentation.displayTime
-                    dragStartVolume = presentation.engine.volume
-                    dragStartBrightness = UIScreen.main.brightness
-                    cancelAutoHide()
-                    speedMenuOpen = false
-                }
-                guard let axis = dragAxis else { return }
-                let width = max(1, UIScreen.main.bounds.width)
-
-                switch axis {
-                case .horizontal:
-                    // 横滑只更新预览，松手才 seek：连续驱动 VLC 会卡死
-                    let duration = presentation.engine.duration
-                    var target = max(0, dragStartTime + Double(value.translation.width) / Double(width) * 120)
-                    if duration > 1 { target = min(target, max(0, duration - 0.5)) }
-                    seekPreview = target
-                    showHUD(icon: "arrow.left.and.right",
-                            text: "\(timeText(target)) / \(Formatters.duration(duration > 0 ? duration : nil))",
-                            duration: 10)
-                case .vertical:
-                    let dy = Double(value.translation.height)
-                    if value.location.x < width / 2 {
-                        let newVolume = min(1, max(0, dragStartVolume - dy / 600))
-                        presentation.setVolume(newVolume)
-                        showHUD(icon: newVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                                text: "音量 \(Int(newVolume * 100))%",
-                                duration: 10)
-                    } else {
-                        let newBrightness = min(1, max(0, dragStartBrightness - dy / 600))
-                        UIScreen.main.brightness = newBrightness
-                        showHUD(icon: "sun.max.fill",
-                                text: "亮度 \(Int(newBrightness * 100))%",
-                                duration: 10)
-                    }
-                }
-            }
-            .onEnded { _ in
-                if dragAxis == .horizontal, let target = seekPreview {
-                    presentation.seek(to: target)
-                }
-                dragAxis = nil
-                seekPreview = nil
-                if let current = hud {
-                    showHUD(icon: current.icon, text: current.text, duration: 0.6)
-                }
-                scheduleAutoHide()
-            }
-    }
+    // MARK: - 手势回调（UIKit 层派发）
 
     private func handleDoubleTap(at location: CGPoint) {
         let width = max(1, UIScreen.main.bounds.width)
@@ -496,6 +462,66 @@ struct PlayerView: View {
             presentation.toggle()
             scheduleAutoHide()
         }
+    }
+
+    private func handlePanBegin(at location: CGPoint) {
+        dragAxis = nil
+        speedMenuOpen = false
+        cancelAutoHide()
+    }
+
+    private func handlePanChange(translation: CGSize, at location: CGPoint) {
+        if dragAxis == nil {
+            let dx = translation.width
+            let dy = translation.height
+            guard abs(dx) > 12 || abs(dy) > 12 else { return }
+            dragAxis = abs(dx) > abs(dy) * 1.3 ? .horizontal : .vertical
+            dragStartTime = presentation.displayTime
+            dragStartVolume = presentation.engine.volume
+            dragStartBrightness = UIScreen.main.brightness
+        }
+        guard let axis = dragAxis else { return }
+        let width = max(1, UIScreen.main.bounds.width)
+
+        switch axis {
+        case .horizontal:
+            let duration = presentation.engine.duration
+            var target = max(0, dragStartTime + Double(translation.width) / Double(width) * 120)
+            if duration > 1 { target = min(target, max(0, duration - 0.5)) }
+            seekPreview = target
+            showHUD(icon: target >= dragStartTime ? "goforward" : "gobackward",
+                    text: "\(timeText(target)) / \(Formatters.duration(duration > 0 ? duration : nil))",
+                    duration: 10)
+        case .vertical:
+            let dy = Double(translation.height)
+            if location.x < width / 2 {
+                let newVolume = min(1, max(0, dragStartVolume - dy / 600))
+                presentation.setVolume(newVolume)
+                showHUD(icon: newVolume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        text: "音量 \(Int(newVolume * 100))%",
+                        duration: 10)
+            } else {
+                let newBrightness = min(1, max(0, dragStartBrightness - dy / 600))
+                UIScreen.main.brightness = newBrightness
+                showHUD(icon: "sun.max.fill",
+                        text: "亮度 \(Int(newBrightness * 100))%",
+                        duration: 10)
+            }
+        }
+    }
+
+    private func handlePanEnd() {
+        if dragAxis == .horizontal, let target = seekPreview {
+            presentation.seek(to: target)
+            if let current = hud {
+                showHUD(icon: current.icon, text: current.text, duration: 0.6)
+            }
+        } else if hud != nil {
+            cancelHUD()
+        }
+        dragAxis = nil
+        seekPreview = nil
+        scheduleAutoHide()
     }
 
     private func seek(by delta: Double) {
@@ -527,6 +553,11 @@ struct PlayerView: View {
         }
     }
 
+    private func showControlsTemporarily() {
+        withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+        scheduleAutoHide()
+    }
+
     private func scheduleAutoHide() {
         controlsTimer?.cancel()
         guard presentation.isPlaying, !showingTools, !speedMenuOpen, !scrubbing, dragAxis == nil else { return }
@@ -548,23 +579,7 @@ struct PlayerView: View {
         favorites.toggle(video)
         let on = favorites.isFavorite(video)
         showHUD(icon: on ? "star.fill" : "star", text: on ? "已收藏" : "已取消收藏", duration: 0.8)
-    }
-
-    private func glassButton(icon: String,
-                             size: CGFloat = 40,
-                             fontSize: CGFloat = 17,
-                             tint: Color = .white,
-                             label: String? = nil,
-                             action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundColor(tint)
-                .frame(width: size, height: size)
-                .glassEffect(.regular.interactive(), in: .circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label ?? icon)
+        scheduleAutoHide()
     }
 
     private func minimizePlayer() {
@@ -597,7 +612,112 @@ struct PlayerHUD: Equatable {
     let text: String
 }
 
-// MARK: - 进度条（时间标签 + 拖动预览；松手才 seek）
+// MARK: - UIKit 手势识别层（核心：绝不拦截 UIButton / UIControl 的触摸）
+
+final class PlayerGestureUIView: UIView, UIGestureRecognizerDelegate {
+    var onSingleTap: (() -> Void)?
+    var onDoubleTap: ((CGPoint) -> Void)?
+    var onPanBegin: ((CGPoint) -> Void)?
+    var onPanChange: ((CGSize, CGPoint) -> Void)?
+    var onPanEnd: (() -> Void)?
+
+    private lazy var singleTap: UITapGestureRecognizer = {
+        let g = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
+        g.numberOfTapsRequired = 1
+        g.delegate = self
+        return g
+    }()
+
+    private lazy var doubleTap: UITapGestureRecognizer = {
+        let g = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        g.numberOfTapsRequired = 2
+        g.delegate = self
+        return g
+    }()
+
+    private lazy var pan: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        g.minimumNumberOfTouches = 1
+        g.maximumNumberOfTouches = 1
+        g.delegate = self
+        return g
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        singleTap.require(toFail: doubleTap)
+        // pan 绝不能 require(toFail: doubleTap)：否则横滑必须等手指抬起才触发，seek 失效
+        addGestureRecognizer(singleTap)
+        addGestureRecognizer(doubleTap)
+        addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleSingleTap(_ g: UITapGestureRecognizer) {
+        onSingleTap?()
+    }
+
+    @objc private func handleDoubleTap(_ g: UITapGestureRecognizer) {
+        onDoubleTap?(g.location(in: self))
+    }
+
+    @objc private func handlePan(_ g: UIPanGestureRecognizer) {
+        switch g.state {
+        case .began:
+            onPanBegin?(g.location(in: self))
+        case .changed:
+            let t = g.translation(in: self)
+            onPanChange?(CGSize(width: t.x, height: t.y), g.location(in: self))
+        case .ended, .cancelled, .failed:
+            onPanEnd?()
+        default:
+            break
+        }
+    }
+
+    // MARK: UIGestureRecognizerDelegate
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 只响应落在空白画面上的手势；按钮 / 进度条等 UIControl 一律交给原生控件
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // 只接收直接落在本手势层上的触摸；按钮 / 控制层 / 进度条一律放行
+        touch.view === self
+    }
+}
+
+struct PlayerGestureOverlay: UIViewRepresentable {
+    var onSingleTap: () -> Void
+    var onDoubleTap: (CGPoint) -> Void
+    var onPanBegin: (CGPoint) -> Void
+    var onPanChange: (CGSize, CGPoint) -> Void
+    var onPanEnd: () -> Void
+
+    func makeUIView(context: Context) -> PlayerGestureUIView {
+        let v = PlayerGestureUIView(frame: .zero)
+        update(v)
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerGestureUIView, context: Context) {
+        update(uiView)
+    }
+
+    private func update(_ v: PlayerGestureUIView) {
+        v.onSingleTap = onSingleTap
+        v.onDoubleTap = onDoubleTap
+        v.onPanBegin = onPanBegin
+        v.onPanChange = onPanChange
+        v.onPanEnd = onPanEnd
+    }
+}
+
+// MARK: - 进度条（UISlider 包装：拖动只预览、松手 seek；原生 UIControl 不与画面手势冲突）
 
 struct PlayerProgressBar: View {
     let time: Double
@@ -605,21 +725,37 @@ struct PlayerProgressBar: View {
     var onSeek: (Double) -> Void
     var onScrubbingChanged: (Bool) -> Void = { _ in }
 
-    @State private var dragging = false
-    @State private var dragTime: Double = 0
+    @State private var previewTime: Double?
 
-    private var total: Double { max(duration, 1) }
-    private var canSeek: Bool { duration > 1 }
-    private var displayTime: Double {
-        if dragging { return dragTime }
-        if time.isFinite, time > 0 { return min(time, total) }
-        return 0
-    }
+    private var shownTime: Double { previewTime ?? max(0, time) }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
+            ProgressSliderRepresentable(
+                value: min(max(shownTime, 0), max(duration, 1)),
+                maximum: max(duration, 1),
+                enabled: duration > 1,
+                onEditingChanged: { editing in
+                    onScrubbingChanged(editing)
+                    if !editing {
+                        // 松手后短暂保留预览值，等 pendingSeek 接管显示
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            previewTime = nil
+                        }
+                    }
+                },
+                onValueChanged: { value, isFinal in
+                    if isFinal {
+                        onSeek(value)
+                    } else {
+                        previewTime = value
+                    }
+                }
+            )
+            .frame(height: 28)
+
             HStack {
-                Text(timeText(displayTime))
+                Text(timeText(shownTime))
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundColor(.white.opacity(0.92))
                 Spacer()
@@ -627,49 +763,6 @@ struct PlayerProgressBar: View {
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundColor(.white.opacity(0.7))
             }
-
-            GeometryReader { geo in
-                let width = max(1, geo.size.width)
-                let pct = min(1, max(0, displayTime / total))
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.22))
-                        .frame(height: 4)
-                    Capsule()
-                        .fill(Color.accent)
-                        .frame(width: width * pct, height: 4)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: dragging ? 16 : 12, height: dragging ? 16 : 12)
-                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                        .position(x: width * pct, y: geo.size.height / 2)
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            guard canSeek else { return }
-                            if !dragging {
-                                dragging = true
-                                onScrubbingChanged(true)
-                            }
-                            let x = min(max(0, value.location.x), width)
-                            dragTime = Double(x / width) * total
-                        }
-                        .onEnded { value in
-                            guard canSeek else { return }
-                            let x = min(max(0, value.location.x), width)
-                            let target = Double(x / width) * total
-                            dragTime = target
-                            dragging = false
-                            onScrubbingChanged(false)
-                            onSeek(target)
-                        }
-                )
-                .allowsHitTesting(canSeek)
-            }
-            .frame(height: 24)
         }
     }
 
@@ -678,11 +771,78 @@ struct PlayerProgressBar: View {
     }
 }
 
+struct ProgressSliderRepresentable: UIViewRepresentable {
+    let value: Double
+    let maximum: Double
+    let enabled: Bool
+    var onEditingChanged: (Bool) -> Void
+    var onValueChanged: (Double, Bool) -> Void
+
+    final class Coordinator: NSObject {
+        var onEditing: (Bool) -> Void = { _ in }
+        var onValue: (Double, Bool) -> Void = { _, _ in }
+        weak var slider: UISlider?
+
+        @objc func valueChanged(_ sender: UISlider) {
+            onValue(Double(sender.value), false)
+        }
+
+        @objc func touchDown(_ sender: UISlider) {
+            onEditing(true)
+            onValue(Double(sender.value), false)
+        }
+
+        @objc func touchUp(_ sender: UISlider) {
+            onValue(Double(sender.value), true)
+            onEditing(false)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UISlider {
+        let s = UISlider()
+        context.coordinator.slider = s
+        s.minimumValue = 0
+        s.maximumValue = Float(max(maximum, 1))
+        s.minimumTrackTintColor = UIColor(Color.accent)
+        s.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
+        s.setThumbImage(Self.thumbImage(diameter: 14), for: .normal)
+        s.setThumbImage(Self.thumbImage(diameter: 18), for: .highlighted)
+        s.isEnabled = enabled
+        let c = context.coordinator
+        c.onEditing = onEditingChanged
+        c.onValue = onValueChanged
+        s.addTarget(c, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
+        s.addTarget(c, action: #selector(Coordinator.touchDown(_:)), for: .touchDown)
+        s.addTarget(c, action: #selector(Coordinator.touchUp(_:)), for: .touchUpInside.union(.touchUpOutside))
+        return s
+    }
+
+    func updateUIView(_ uiView: UISlider, context: Context) {
+        context.coordinator.onEditing = onEditingChanged
+        context.coordinator.onValue = onValueChanged
+        uiView.maximumValue = Float(max(maximum, 1))
+        uiView.isEnabled = enabled
+        // 手指按住时不覆盖 slider 位置，否则进度圆点会被回拉
+        if !uiView.isTracking {
+            uiView.value = Float(min(max(value, 0), max(maximum, 1)))
+        }
+    }
+
+    private static func thumbImage(diameter: CGFloat) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: diameter, height: diameter))
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+        }
+    }
+}
+
 // MARK: - 播放设置 Sheet
 
 struct PlayerToolsSheet: View {
     @ObservedObject var presentation: PlayerPresentation
-    var onClosePlayback: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var snapshotMessage: String?
 
@@ -787,17 +947,6 @@ struct PlayerToolsSheet: View {
                         }
                     }
                 }
-
-                Section {
-                    Button(role: .destructive) {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            onClosePlayback()
-                        }
-                    } label: {
-                        Label("停止播放并退出", systemImage: "stop.fill")
-                    }
-                }
             }
             .navigationTitle("播放设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -865,8 +1014,6 @@ struct VLCVideoViewRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VLCVideoContainerView, context: Context) {
-        // 每 0.5s 进度刷新都会触发 updateUIView；重复 setDrawable 会重建视频输出，
-        // 导致播放卡顿/黑屏，只在 drawable 变化时赋值。
         if (player.mediaPlayer.drawable as? UIView) !== uiView {
             player.mediaPlayer.drawable = uiView
         }

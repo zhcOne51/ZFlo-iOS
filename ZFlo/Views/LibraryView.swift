@@ -49,6 +49,7 @@ struct LibraryView: View {
                 content
             }
             .background(Color.background.ignoresSafeArea())
+            .navigationTitle("媒体库")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -123,7 +124,8 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if loading {
+        // 只在首次还没有数据时显示骨架屏；切 Tab 回来重扫时保留现有列表和滚动位置
+        if loading && videos.isEmpty {
             ScrollView { SkeletonGrid() }
         } else {
             // 三个子页全部常驻，用 opacity 切换：切换 tab 不销毁 ScrollView，
