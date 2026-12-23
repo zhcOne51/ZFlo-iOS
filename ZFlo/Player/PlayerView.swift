@@ -119,7 +119,7 @@ struct PlayerView: View {
                 speedMenuOverlay
             }
         }
-        .statusBarHidden(true)
+        .statusBarHidden(isFullscreenLocked)
         .onAppear {
             initialBrightness = UIScreen.main.brightness
             presentation.startPlayback()
@@ -154,7 +154,16 @@ struct PlayerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .zfloFullscreenModeChanged)) { _ in
-            fullscreenMode = PlayerWindowController.shared.fullscreenMode
+            let mode = PlayerWindowController.shared.fullscreenMode
+            fullscreenMode = mode
+            // 进入全屏：自动收起控制栏（单击屏幕可唤出），体验与主流播放器一致；退出全屏恢复控制栏
+            if mode != .autoRotate {
+                cancelAutoHide()
+                withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
+            } else {
+                withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
+                scheduleAutoHide()
+            }
         }
         .sheet(isPresented: $showingTools) {
             PlayerToolsSheet(presentation: presentation)
@@ -356,24 +365,17 @@ struct PlayerView: View {
 
     private func toggleFullscreenMode() {
         speedMenuOpen = false
-        let targetMode: PlayerFullscreenMode
-        switch fullscreenMode {
-        case .autoRotate:
-            // 按视频原始宽高决定：横屏视频横屏全屏，竖屏视频竖屏全屏
+        if fullscreenMode != .autoRotate {
+            PlayerWindowController.shared.exitFullscreen()
+        } else {
             let size = presentation.engine.mediaPlayer.videoSize
-            if size.width > 0, size.height > 0, size.width >= size.height {
-                targetMode = .landscape
-            } else if size.width > 0, size.height > 0, size.height > size.width {
-                targetMode = .portrait
+            if size.width > 0, size.height > 0 {
+                PlayerWindowController.shared.enterFullscreen(videoSize: size)
             } else {
-                // 视频尺寸尚未解析出来（例如刚起播）：根据屏幕当前方向兜底判断
-                targetMode = UIScreen.main.bounds.width > UIScreen.main.bounds.height ? .landscape : .portrait
+                // 尺寸还没出来时按当前界面方向兜底（普通竖屏窗口下一般先按横屏处理，尺寸出来后自动纠正）
+                PlayerWindowController.shared.enterFullscreen(videoSize: CGSize(width: 16, height: 9))
             }
-        case .portrait, .landscape:
-            targetMode = .autoRotate
         }
-        fullscreenMode = targetMode
-        PlayerWindowController.shared.fullscreenMode = targetMode
         scheduleAutoHide()
     }
 
