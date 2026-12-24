@@ -1,6 +1,6 @@
 # ZFlo iOS —— AI 交接文档
 
-> 给接手的 AI：这是一个 Windows 上开发、云端构建的 iOS 原生视频播放器。读完本文档即可接手改代码并打包 ipa。
+> 给接手的 AI：这是一个在 Windows 上开发并**在本地交叉编译出 IPA** 的 iOS 原生视频播放器（第三方依赖与 CI 工具链见 CLAUDE.md 和 LOCAL-BUILD.md）。
 
 ## 一、项目定位
 
@@ -21,25 +21,25 @@
 | 签名 | 无签名构建（`CODE_SIGNING_ALLOWED=NO`） | 产物给 TrollStore/Sideloadly 侧载 |
 | 脚本沙箱 | `ENABLE_USER_SCRIPT_SANDBOXING: NO` | Xcode 15+ 默认 YES 会阻止 rsync 嵌入 framework，**别改回 YES** |
 
-## 三、构建与交付流水线
+## 三、构建与交付流水线（重要：默认用本机交叉编译，不要用 GitHub！）
 
-### 1. 改代码
-- Swift 源码在 `ZFlo/`（App/Models/Player/Services/Views）
-- **改完先做语法检查**（本机有 Swift 工具链）：
+> ⚠️ **先看项目根目录 `CLAUDE.md` 和 `LOCAL-BUILD.md`！** 本机已配好 iOS 26 SDK + Swift 宏插件的交叉编译链，本地交叉编译出 arm64 真机 IPA 只需约 1 分钟，而 GitHub Actions 排队经常超过 15 分钟被取消、下载 IPA 也常卡断。**所有 AI 默认用下面的一键本地脚本出 IPA 发给用户，不要 push 后等 GitHub 编译！** 下面 2~5 小节的 GitHub 流程仅在你修改第三方依赖库或用户明确点名要 CI 包时才用。
+
+### 1. 本机改代码并交叉类型检查
+- Swift 源码在 `ZFlo/`（App/Models/Player/Services/Views）。
+- 一键类型检查（含 iOS 26 SDK 类型/API/宏检查，约 20 秒）：
   ```bash
-  SWIFTC="$LOCALAPPDATA/Programs/Swift/Toolchains/6.4.2+Asserts/usr/bin/swiftc.exe"
-  cd /d/ZFlo-iOS && "$SWIFTC" -parse $(find ZFlo -name "*.swift") 2>&1 | grep -c "error:"
-  # 输出 0 表示语法通过（注意：只查语法，不查 API 类型；类型错误靠 CI 暴露）
+  python scripts/build-local-ipa.py --check
   ```
-- 新增文件后：`node scripts/gen-xcodeproj.js`
 
-### 2. 推送触发云端构建
+### 2. 本地交叉编译打包并直接发给用户（标准流程）
 ```bash
-cd /d/ZFlo-iOS
-git add -A && git commit -m "fix: xxx"
-git push origin main   # 需要 GitHub PAT（见下）
+python scripts/build-local-ipa.py my-tag
+# 生成 D:\ZFlo-iOS\ZFlo-unsigned-my-tag.ipa，用 SendUserFile 发给用户即可（TrollStore 直接安装，无需签名）。
 ```
-push 到 main 会自动触发 GitHub Actions：装 XcodeGen → pod install → 编译 → 打包 → **发布到 GitHub Releases**。
+需要代码备份时可 `git commit` 并顺手 `git push origin main`（云端 CI 会自动跑，不用等它）。
+
+### （备用）GitHub 云端构建（仅特殊场景用）
 
 ### 3. 监控构建（用 Node，本机 curl 被网络环境干扰）
 ```bash
